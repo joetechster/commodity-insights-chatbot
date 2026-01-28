@@ -1,65 +1,25 @@
-import json
-import math
+﻿import json
+import logging
 import os
+import re
 import threading
 import time
 from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
-DATA_PATH = os.path.join(os.path.dirname(__file__), "procurement_prices.csv")
+logger = logging.getLogger("commodity_bot.tools")
 
+CACHE_TTL_SECONDS = int(os.getenv("DATA_CACHE_TTL_SECONDS", "300"))
+DATA_DIR = os.getenv("DATA_DIR", os.path.join(os.path.dirname(__file__), "data"))
+MARKET_CSV = os.path.join(DATA_DIR, "market_prices.csv")
+PROCUREMENT_CSV = os.path.join(DATA_DIR, "procurement_prices.csv")
+META_JSON = os.path.join(DATA_DIR, "meta.json")
+NEWS_JSON = os.path.join(DATA_DIR, "news.json")
 
-def _parse_date(value: str) -> date:
-    if value in (None, "", "today"):
-        return datetime.utcnow().date()
-    if value == "yesterday":
-        return datetime.utcnow().date() - timedelta(days=1)
-    try:
-        return datetime.fromisoformat(value).date()
-    except ValueError as exc:
-        raise ValueError(f"Invalid date: {value}") from exc
-
-
-def _date_range(start: date, end: date):
-    if end < start:
-        start, end = end, start
-    current = start
-    while current <= end:
-        yield current
-        current += timedelta(days=1)
-
-
-def _ttl_cache(ttl_seconds: int = 60):
-    def decorator(fn):
-        cache = {}
-        lock = threading.Lock()
-
-        def wrapper(*args, **kwargs):
-            key = (args, tuple(sorted(kwargs.items())))
-            now = time.time()
-            with lock:
-                if key in cache:
-                    cached_value, ts = cache[key]
-                    if now - ts < ttl_seconds:
-                        return cached_value
-                value = fn(*args, **kwargs)
-                cache[key] = (value, now)
-                return value
-
-        return wrapper
-
-    return decorator
-
-
-_COMMODITIES = {
-    "wheat": {"currency": "USD", "unit": "USD/mt", "base": 245.0},
-    "corn": {"currency": "USD", "unit": "USD/mt", "base": 182.0},
-    "soybeans": {"currency": "USD", "unit": "USD/mt", "base": 415.0},
-    "copper": {"currency": "USD", "unit": "USD/lb", "base": 4.05},
-    "aluminum": {"currency": "USD", "unit": "USD/mt", "base": 2205.0},
-    "steel": {"currency": "USD", "unit": "USD/mt", "base": 710.0},
-}
+_DATA_CACHE: Dict[str, Any] = {"dataset": None, "ts": 0.0}
+_CACHE_LOCK = threading.Lock()
 
 _SYNONYMS = {
     "soya": "soybeans",
@@ -69,192 +29,520 @@ _SYNONYMS = {
 }
 
 
-def resolve_commodity(name: str):
-    if not name:
-        return {"canonical": None, "notes": "No commodity provided"}
-    key = name.strip().lower()
-    canonical = _SYNONYMS.get(key, key)
-    if canonical in _COMMODITIES:
-        return {"canonical": canonical, "notes": "ok"}
-    return {"canonical": canonical, "notes": "unknown commodity"}
+def warm_cache() -> None:
+    logger.info("warm_cache.start")
+    try:
+        dataset = _get_dataset(force_refresh=True)
+        logger.info(build_source_report(dataset))
+    except Exception:
+        logger.exception("warm_cache failed")
+    logger.info("warm_cache.done")
 
 
-def _market_price_for_date(commodity: str, target_date: date):
-    info = _COMMODITIES.get(commodity)
-    if not info:
-        raise ValueError(f"Unsupported commodity: {commodity}")
-    base = info["base"]
-    day_index = target_date.toordinal()
-    seasonal = 1.0 + 0.03 * math.sin(day_index / 15.0)
-    drift = 1.0 + 0.0005 * (day_index % 30)
-    price = base * seasonal * drift
-    if price < 0:
-        price = base
-    return round(price, 2)
+def get_data_timestamp() -> Optional[str]:
+    logger.debug("get_data_timestamp")
+    dataset = _get_dataset()
+    return dataset.get("meta", {}).get("captured_at")
 
 
-@_ttl_cache(ttl_seconds=60)
-def get_market_price(commodity: str, date: str = "today"):
-    target_date = _parse_date(date)
-    price = _market_price_for_date(commodity, target_date)
-    info = _COMMODITIES.get(commodity, {"currency": "USD", "unit": "USD/unit"})
-    return {
-        "commodity": commodity,
-        "price": price,
-        "currency": info["currency"],
-        "unit": info["unit"],
-        "as_of": target_date.isoformat(),
-        "source": "mock_market",
-    }
+def list_commodities(force_refresh: bool = False) -> Dict[str, Any]:
+    logger.debug("list_commodities force_refresh=%s", force_refresh)
+    dataset = _get_dataset(force_refresh=force_refresh)
+    commodities = dataset.get("commodities", [])
+    notes = "ok" if commodities else "no commodities detected from source"
+    return {"commodities": commodities, "notes": notes}
 
 
-def get_price_history(commodity: str, start_date: str, end_date: str):
+def resolve_commodity(name: str, force_refresh: bool = False) -> Dict[str, Any]:
+    logger.debug("resolve_commodity name=%s force_refresh=%s", name, force_refresh)
+    dataset = _get_dataset(force_refresh=force_refresh)
+    commodities = dataset.get("commodities", [])
+    canonical = _canonicalize_commodity(name)
+    matches = []
+    if canonical in commodities:
+        matches = [canonical]
+    else:
+        matches = [c for c in commodities if canonical and canonical in c]
+    notes = "ok" if canonical in commodities else "unknown commodity"
+    return {"canonical": canonical, "matches": matches, "notes": notes}
+
+
+def get_market_price(commodity: str, date: str = "latest", force_refresh: bool = False) -> Dict[str, Any]:
+    logger.debug("get_market_price commodity=%s date=%s force_refresh=%s", commodity, date, force_refresh)
+    dataset = _get_dataset(force_refresh=force_refresh)
+    df = dataset["market"]
+    return _get_price_from_series(df, commodity, date, source="price-teal-gamma")
+
+
+def get_procurement_price(commodity: str, date: str = "latest", force_refresh: bool = False) -> Dict[str, Any]:
+    logger.debug("get_procurement_price commodity=%s date=%s force_refresh=%s", commodity, date, force_refresh)
+    dataset = _get_dataset(force_refresh=force_refresh)
+    df = dataset["procurement"]
+    return _get_price_from_series(df, commodity, date, source="price-teal-gamma")
+
+
+def get_price_history(
+    commodity: str,
+    series: str,
+    start_date: str,
+    end_date: str,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    logger.debug(
+        "get_price_history commodity=%s series=%s start=%s end=%s force_refresh=%s",
+        commodity,
+        series,
+        start_date,
+        end_date,
+        force_refresh,
+    )
+    dataset = _get_dataset(force_refresh=force_refresh)
+    df = _select_series(dataset, series)
+    canonical = _canonicalize_commodity(commodity)
     start = _parse_date(start_date)
     end = _parse_date(end_date)
-    points = []
-    for day in _date_range(start, end):
-        points.append({"date": day.isoformat(), "price": _market_price_for_date(commodity, day)})
-    info = _COMMODITIES.get(commodity, {"currency": "USD", "unit": "USD/unit"})
-    return {
-        "commodity": commodity,
-        "points": points,
-        "currency": info["currency"],
-        "unit": info["unit"],
-        "source": "mock_market",
-    }
+    if start is None or end is None:
+        return {"points": [], "currency": None, "unit": None, "notes": "invalid date"}
+    if end < start:
+        start, end = end, start
+    subset = df[(df["commodity"] == canonical) & (df["date"] >= start) & (df["date"] <= end)]
+    points = [
+        {"date": row["date"].isoformat(), "price": float(row["price"])}
+        for _, row in subset.sort_values("date").iterrows()
+    ]
+    currency, unit = _series_metadata(subset)
+    return {"points": points, "currency": currency, "unit": unit}
 
 
-def _load_procurement():
-    if not os.path.exists(DATA_PATH):
-        return pd.DataFrame(columns=["date", "commodity", "price", "currency", "unit", "volume"])
-    df = pd.read_csv(DATA_PATH)
-    if "date" in df.columns:
-        df["date"] = pd.to_datetime(df["date"]).dt.date
-    return df
-
-
-def get_procurement_stats(commodity: str, start_date: str, end_date: str):
-    start = _parse_date(start_date)
-    end = _parse_date(end_date)
-    df = _load_procurement()
+def trend_analysis(
+    commodity: str,
+    series: str = "market",
+    window_days: int = 30,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    logger.debug(
+        "trend_analysis commodity=%s series=%s window_days=%s force_refresh=%s",
+        commodity,
+        series,
+        window_days,
+        force_refresh,
+    )
+    dataset = _get_dataset(force_refresh=force_refresh)
+    df = _select_series(dataset, series)
+    canonical = _canonicalize_commodity(commodity)
+    df = df[df["commodity"] == canonical]
     if df.empty:
-        return {"avg_procurement_price": None, "currency": None, "unit": None, "records": 0}
-    mask = (df["commodity"].str.lower() == commodity.lower()) & (df["date"] >= start) & (df["date"] <= end)
-    subset = df.loc[mask]
-    if subset.empty:
-        return {"avg_procurement_price": None, "currency": None, "unit": None, "records": 0}
-    avg_price = round(float(subset["price"].mean()), 2)
-    currency = subset["currency"].iloc[0]
-    unit = subset["unit"].iloc[0]
+        return {
+            "direction": None,
+            "pct_change": None,
+            "start_price": None,
+            "end_price": None,
+            "window": window_days,
+            "notes": "no data",
+        }
+    df = df.sort_values("date")
+    end_date = df["date"].max()
+    start_date = end_date - timedelta(days=window_days)
+    window = df[df["date"] >= start_date]
+    if window.empty:
+        window = df.tail(2)
+    start_price = float(window.iloc[0]["price"])
+    end_price = float(window.iloc[-1]["price"])
+    pct_change = _pct_change(start_price, end_price)
+    direction = _direction_from_pct(pct_change)
     return {
-        "avg_procurement_price": avg_price,
-        "currency": currency,
-        "unit": unit,
-        "records": int(subset.shape[0]),
+        "direction": direction,
+        "pct_change": pct_change,
+        "start_price": start_price,
+        "end_price": end_price,
+        "window": window_days,
     }
 
 
-def compare_procurement_vs_market(commodity: str, start_date: str, end_date: str):
-    procurement = get_procurement_stats(commodity, start_date, end_date)
-    market_history = get_price_history(commodity, start_date, end_date)
-    points = market_history["points"]
-    if not points or procurement["avg_procurement_price"] is None:
+def compare_procurement_vs_market(
+    commodity: str,
+    date: str = "latest",
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    logger.debug(
+        "compare_procurement_vs_market commodity=%s date=%s force_refresh=%s",
+        commodity,
+        date,
+        force_refresh,
+    )
+    dataset = _get_dataset(force_refresh=force_refresh)
+    market = dataset["market"]
+    procurement = dataset["procurement"]
+    canonical = _canonicalize_commodity(commodity)
+
+    if market.empty or procurement.empty:
         return {
             "variance_pct": None,
             "market_price": None,
-            "procurement_avg": procurement["avg_procurement_price"],
-            "currency": procurement.get("currency"),
-            "unit": procurement.get("unit"),
+            "procurement_price": None,
             "interpretation": "insufficient data",
         }
-    market_avg = sum(p["price"] for p in points) / len(points)
-    market_avg = round(market_avg, 2)
-    procurement_avg = procurement["avg_procurement_price"]
-    variance_pct = round(((procurement_avg - market_avg) / market_avg) * 100.0, 2)
+
+    market_df = market[market["commodity"] == canonical]
+    procurement_df = procurement[procurement["commodity"] == canonical]
+
+    if market_df.empty or procurement_df.empty:
+        return {
+            "variance_pct": None,
+            "market_price": None,
+            "procurement_price": None,
+            "interpretation": "insufficient data",
+        }
+
+    if date in (None, "", "latest", "today"):
+        common_dates = set(market_df["date"]).intersection(set(procurement_df["date"]))
+        if not common_dates:
+            return {
+                "variance_pct": None,
+                "market_price": None,
+                "procurement_price": None,
+                "interpretation": "no overlapping dates",
+            }
+        target_date = max(common_dates)
+    else:
+        target_date = _parse_date(date)
+
+    market_row = market_df[market_df["date"] == target_date]
+    procurement_row = procurement_df[procurement_df["date"] == target_date]
+
+    if market_row.empty or procurement_row.empty:
+        return {
+            "variance_pct": None,
+            "market_price": None,
+            "procurement_price": None,
+            "interpretation": "date not available",
+        }
+
+    market_price = float(market_row.iloc[-1]["price"])
+    procurement_price = float(procurement_row.iloc[-1]["price"])
+    variance_pct = _pct_change(market_price, procurement_price)
     interpretation = "procurement above market" if variance_pct > 0 else "procurement below market"
+
     return {
         "variance_pct": variance_pct,
-        "market_price": market_avg,
-        "procurement_avg": procurement_avg,
-        "currency": procurement.get("currency") or market_history.get("currency"),
-        "unit": procurement.get("unit") or market_history.get("unit"),
+        "market_price": market_price,
+        "procurement_price": procurement_price,
         "interpretation": interpretation,
     }
 
 
-@_ttl_cache(ttl_seconds=60)
-def get_news(commodity: str, window_days: int = 7):
-    today = datetime.utcnow().date()
-    items = [
-        {
-            "title": f"{commodity.title()} logistics disruptions tighten near-term supply",
-            "source": "MockWire",
-            "published_at": (today - timedelta(days=2)).isoformat(),
-            "url": "https://example.com/mockwire",
-        },
-        {
-            "title": f"Weather shifts alter {commodity} yield outlook",
-            "source": "MockDaily",
-            "published_at": (today - timedelta(days=4)).isoformat(),
-            "url": "https://example.com/mockdaily",
-        },
+def variance_over_time(
+    commodity: str,
+    start_date: str,
+    end_date: str,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    logger.debug(
+        "variance_over_time commodity=%s start=%s end=%s force_refresh=%s",
+        commodity,
+        start_date,
+        end_date,
+        force_refresh,
+    )
+    dataset = _get_dataset(force_refresh=force_refresh)
+    market = dataset["market"]
+    procurement = dataset["procurement"]
+    canonical = _canonicalize_commodity(commodity)
+    start = _parse_date(start_date)
+    end = _parse_date(end_date)
+    if start is None or end is None:
+        return {"points": [], "avg_variance_pct": None}
+    if end < start:
+        start, end = end, start
+
+    market = market[(market["commodity"] == canonical) & (market["date"] >= start) & (market["date"] <= end)]
+    procurement = procurement[(procurement["commodity"] == canonical) & (procurement["date"] >= start) & (procurement["date"] <= end)]
+
+    merged = pd.merge(market, procurement, on="date", suffixes=("_market", "_procurement"))
+    if merged.empty:
+        return {"points": [], "avg_variance_pct": None}
+
+    merged["variance_pct"] = ((merged["price_procurement"] - merged["price_market"]) / merged["price_market"]) * 100.0
+    points = [
+        {"date": row["date"].isoformat(), "variance_pct": float(row["variance_pct"])}
+        for _, row in merged.iterrows()
     ]
-    summary = f"Mock coverage highlights supply logistics and yield outlook affecting {commodity}."
-    return {"items": items[: max(1, min(len(items), 5))], "summary": summary}
+    avg_variance = float(merged["variance_pct"].mean()) if not merged.empty else None
+    return {"points": points, "avg_variance_pct": avg_variance}
 
 
-def forecast_price(commodity: str, horizon_days: int = 30):
-    today = datetime.utcnow().date()
-    base = _market_price_for_date(commodity, today)
-    slope = 0.0015 if commodity in ("copper", "aluminum", "steel") else 0.0008
+def avg_procurement_cost_this_month(
+    commodity: str,
+    month: str,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    logger.debug(
+        "avg_procurement_cost_this_month commodity=%s month=%s force_refresh=%s",
+        commodity,
+        month,
+        force_refresh,
+    )
+    dataset = _get_dataset(force_refresh=force_refresh)
+    df = dataset["procurement"]
+    canonical = _canonicalize_commodity(commodity)
+    start, end = _parse_month(month)
+    if start is None:
+        return {"avg": None, "currency": None, "unit": None, "records": 0}
+    subset = df[(df["commodity"] == canonical) & (df["date"] >= start) & (df["date"] <= end)]
+    if subset.empty:
+        return {"avg": None, "currency": None, "unit": None, "records": 0}
+    avg_value = float(subset["price"].mean())
+    currency, unit = _series_metadata(subset)
+    return {"avg": avg_value, "currency": currency, "unit": unit, "records": int(subset.shape[0])}
+
+
+def cross_commodity_ranking(
+    month: str,
+    series: str = "market",
+    metric: str = "avg",
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    logger.debug(
+        "cross_commodity_ranking month=%s series=%s metric=%s force_refresh=%s",
+        month,
+        series,
+        metric,
+        force_refresh,
+    )
+    dataset = _get_dataset(force_refresh=force_refresh)
+    df = _select_series(dataset, series)
+    start, end = _parse_month(month)
+    if start is None:
+        return {"most_expensive": None, "least_expensive": None, "ranking": []}
+    subset = df[(df["date"] >= start) & (df["date"] <= end)]
+    if subset.empty:
+        return {"most_expensive": None, "least_expensive": None, "ranking": []}
+
+    grouped = subset.groupby("commodity")["price"].mean().sort_values(ascending=False)
+    ranking = []
+    for commodity, avg_price in grouped.items():
+        commodity_df = subset[subset["commodity"] == commodity]
+        currency, unit = _series_metadata(commodity_df)
+        ranking.append(
+            {
+                "commodity": commodity,
+                "avg_price": float(avg_price),
+                "currency": currency,
+                "unit": unit,
+            }
+        )
+
+    most_expensive = ranking[0] if ranking else None
+    least_expensive = ranking[-1] if ranking else None
+    return {"most_expensive": most_expensive, "least_expensive": least_expensive, "ranking": ranking}
+
+
+def forecast_price(
+    commodity: str,
+    horizon_days: int = 30,
+    series: str = "market",
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    logger.debug(
+        "forecast_price commodity=%s horizon_days=%s series=%s force_refresh=%s",
+        commodity,
+        horizon_days,
+        series,
+        force_refresh,
+    )
+    dataset = _get_dataset(force_refresh=force_refresh)
+    df = _select_series(dataset, series)
+    canonical = _canonicalize_commodity(commodity)
+    df = df[df["commodity"] == canonical].sort_values("date")
+    if df.empty or len(df) < 2:
+        return {
+            "forecast_points": [],
+            "confidence": "low",
+            "method": "naive",
+            "assumptions": "insufficient history",
+        }
+
+    window = df.tail(min(len(df), 60))
+    prices = window["price"].tolist()
+    deltas = [prices[i] - prices[i - 1] for i in range(1, len(prices))]
+    avg_delta = sum(deltas) / len(deltas) if deltas else 0.0
+
+    last_date = window["date"].iloc[-1]
+    last_price = float(window["price"].iloc[-1])
+
     points = []
-    for i in range(horizon_days + 1):
-        day = today + timedelta(days=i)
-        price = base * (1 + slope * i)
-        points.append({"date": day.isoformat(), "price": round(price, 2)})
+    for i in range(1, horizon_days + 1):
+        target_date = last_date + timedelta(days=i)
+        price = max(0.0, last_price + avg_delta * i)
+        points.append({"date": target_date.isoformat(), "price": float(price)})
+
+    confidence = "medium" if len(window) >= 15 else "low"
     return {
         "forecast_points": points,
-        "confidence": "medium",
-        "method": "mock_trend",
-        "assumptions": "stable demand; no major shocks",
+        "confidence": confidence,
+        "method": "recent average daily change",
+        "assumptions": "uses historical market series only",
     }
 
 
-def scenario_impact(commodity: str, pct_change: float, baseline_volume: float = None):
-    current = get_market_price(commodity, date="today")
-    price = current["price"]
+def scenario_impact(
+    commodity: str,
+    pct_change: float,
+    baseline_volume: Optional[float] = None,
+    baseline_spend: Optional[float] = None,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
+    logger.debug(
+        "scenario_impact commodity=%s pct_change=%s baseline_volume=%s baseline_spend=%s force_refresh=%s",
+        commodity,
+        pct_change,
+        baseline_volume,
+        baseline_spend,
+        force_refresh,
+    )
     pct = pct_change / 100.0
-    if baseline_volume is None:
-        delta_cost = round(price * pct, 2)
-        notes = "delta_cost is per-unit based on current market price"
+    if baseline_spend is not None:
+        delta_cost = float(baseline_spend) * pct
+        notes = "delta_cost uses baseline_spend"
     else:
-        delta_cost = round(price * pct * baseline_volume, 2)
-        notes = "delta_cost uses provided baseline_volume"
-    return {"delta_cost": delta_cost, "notes": notes}
+        price_payload = get_market_price(commodity, date="latest", force_refresh=force_refresh)
+        price = price_payload.get("price")
+        if price is None:
+            return {"delta_cost": None, "notes": "no market price available"}
+        if baseline_volume is None:
+            delta_cost = float(price) * pct
+            notes = "delta_cost is per-unit based on current market price"
+        else:
+            delta_cost = float(price) * pct * float(baseline_volume)
+            notes = "delta_cost uses baseline_volume"
+    return {"delta_cost": float(delta_cost), "notes": notes}
+
+
+def management_summary(commodity: str, force_refresh: bool = False) -> Dict[str, Any]:
+    logger.debug("management_summary commodity=%s force_refresh=%s", commodity, force_refresh)
+    market = get_market_price(commodity, date="latest", force_refresh=force_refresh)
+    procurement = get_procurement_price(commodity, date="latest", force_refresh=force_refresh)
+    trend = trend_analysis(commodity, series="market", window_days=30, force_refresh=force_refresh)
+    comparison = compare_procurement_vs_market(commodity, date="latest", force_refresh=force_refresh)
+
+    bullets = []
+    if market.get("price") is not None:
+        bullets.append(
+            f"Market price {market['price']} {market.get('unit') or ''} as of {market.get('as_of')}"
+        )
+    if procurement.get("price") is not None:
+        bullets.append(
+            f"Procurement price {procurement['price']} {procurement.get('unit') or ''} as of {procurement.get('as_of')}"
+        )
+    if trend.get("pct_change") is not None:
+        bullets.append(
+            f"30-day market trend is {trend['direction']} ({trend['pct_change']:.2f}%)"
+        )
+    if comparison.get("variance_pct") is not None:
+        bullets.append(
+            f"Procurement variance vs market: {comparison['variance_pct']:.2f}%"
+        )
+
+    return {
+        "bullets": bullets,
+        "key_numbers": {
+            "market_price": market.get("price"),
+            "procurement_price": procurement.get("price"),
+            "trend_pct_change": trend.get("pct_change"),
+            "variance_pct": comparison.get("variance_pct"),
+        },
+    }
+
+
+def get_news(commodity: str, force_refresh: bool = False) -> Dict[str, Any]:
+    logger.debug("get_news commodity=%s force_refresh=%s", commodity, force_refresh)
+    dataset = _get_dataset(force_refresh=force_refresh)
+    news_items = dataset.get("news", [])
+    canonical = _canonicalize_commodity(commodity)
+
+    filtered = []
+    for item in news_items:
+        title = str(item.get("title", "")).lower()
+        item_commodity = str(item.get("commodity", "")).lower()
+        if canonical and (canonical in title or canonical in item_commodity):
+            filtered.append(item)
+
+    if filtered:
+        return {"available": True, "items": filtered[:5], "notes": "source news"}
+
+    movement = _data_only_movement(commodity, dataset)
+    return {
+        "available": False,
+        "message": "No news feed is available from the data source.",
+        "data_only_insights": movement,
+    }
+
+
+def extract_commodity_mentions(message: str, commodity_list: Optional[List[str]] = None) -> List[str]:
+    logger.debug("extract_commodity_mentions message_len=%s", len(message) if message else 0)
+    if not message:
+        return []
+    text = message.lower()
+    commodity_list = commodity_list or list_commodities().get("commodities", [])
+    found = set()
+    for commodity in commodity_list:
+        if _contains_phrase(text, commodity):
+            found.add(commodity)
+    for synonym, canonical in _SYNONYMS.items():
+        if _contains_phrase(text, synonym):
+            found.add(canonical)
+    return sorted(found)
+
+
+def is_commodity_allowed(commodity: str, allowed: Optional[List[str]]) -> bool:
+    if not allowed:
+        return False
+    canonical = _canonicalize_commodity(commodity)
+    return canonical in allowed
 
 
 TOOL_REGISTRY = {
+    "list_commodities": list_commodities,
     "resolve_commodity": resolve_commodity,
     "get_market_price": get_market_price,
+    "get_procurement_price": get_procurement_price,
     "get_price_history": get_price_history,
-    "get_procurement_stats": get_procurement_stats,
+    "trend_analysis": trend_analysis,
     "compare_procurement_vs_market": compare_procurement_vs_market,
-    "get_news": get_news,
+    "variance_over_time": variance_over_time,
+    "avg_procurement_cost_this_month": avg_procurement_cost_this_month,
+    "cross_commodity_ranking": cross_commodity_ranking,
     "forecast_price": forecast_price,
     "scenario_impact": scenario_impact,
+    "management_summary": management_summary,
+    "get_news": get_news,
 }
 
 
-def tool_schemas():
+def tool_schemas() -> List[Dict[str, Any]]:
     return [
         {
             "type": "function",
             "function": {
-                "name": "resolve_commodity",
-                "description": "Resolve commodity names and synonyms to a canonical commodity.",
+                "name": "list_commodities",
+                "description": "List available commodities from the data source.",
                 "parameters": {
                     "type": "object",
-                    "properties": {"name": {"type": "string"}},
+                    "properties": {"force_refresh": {"type": "boolean"}},
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "resolve_commodity",
+                "description": "Resolve a commodity name to a canonical match.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "force_refresh": {"type": "boolean"},
+                    },
                     "required": ["name"],
                 },
             },
@@ -263,12 +551,29 @@ def tool_schemas():
             "type": "function",
             "function": {
                 "name": "get_market_price",
-                "description": "Get a market price for a commodity on a given date.",
+                "description": "Get market price for a commodity on a given date (latest by default).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "commodity": {"type": "string"},
                         "date": {"type": "string"},
+                        "force_refresh": {"type": "boolean"},
+                    },
+                    "required": ["commodity"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_procurement_price",
+                "description": "Get procurement price for a commodity on a given date (latest by default).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "commodity": {"type": "string"},
+                        "date": {"type": "string"},
+                        "force_refresh": {"type": "boolean"},
                     },
                     "required": ["commodity"],
                 },
@@ -278,60 +583,32 @@ def tool_schemas():
             "type": "function",
             "function": {
                 "name": "get_price_history",
-                "description": "Get a time series of market prices for a commodity.",
+                "description": "Get historical prices for a commodity and series (market or procurement).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "commodity": {"type": "string"},
+                        "series": {"type": "string", "enum": ["market", "procurement"]},
                         "start_date": {"type": "string"},
                         "end_date": {"type": "string"},
+                        "force_refresh": {"type": "boolean"},
                     },
-                    "required": ["commodity", "start_date", "end_date"],
+                    "required": ["commodity", "series", "start_date", "end_date"],
                 },
             },
         },
         {
             "type": "function",
             "function": {
-                "name": "get_procurement_stats",
-                "description": "Compute procurement average price and record count from procurement data.",
+                "name": "trend_analysis",
+                "description": "Analyze trend direction and percent change for a commodity series.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "commodity": {"type": "string"},
-                        "start_date": {"type": "string"},
-                        "end_date": {"type": "string"},
-                    },
-                    "required": ["commodity", "start_date", "end_date"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "compare_procurement_vs_market",
-                "description": "Compare procurement average to market average over a date range.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "commodity": {"type": "string"},
-                        "start_date": {"type": "string"},
-                        "end_date": {"type": "string"},
-                    },
-                    "required": ["commodity", "start_date", "end_date"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "get_news",
-                "description": "Get recent news items for a commodity.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "commodity": {"type": "string"},
+                        "series": {"type": "string", "enum": ["market", "procurement"]},
                         "window_days": {"type": "integer"},
+                        "force_refresh": {"type": "boolean"},
                     },
                     "required": ["commodity"],
                 },
@@ -340,13 +617,81 @@ def tool_schemas():
         {
             "type": "function",
             "function": {
+                "name": "compare_procurement_vs_market",
+                "description": "Compare procurement price to market price for a commodity on a date.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "commodity": {"type": "string"},
+                        "date": {"type": "string"},
+                        "force_refresh": {"type": "boolean"},
+                    },
+                    "required": ["commodity"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "variance_over_time",
+                "description": "Compute procurement vs market variance over time for a commodity.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "commodity": {"type": "string"},
+                        "start_date": {"type": "string"},
+                        "end_date": {"type": "string"},
+                        "force_refresh": {"type": "boolean"},
+                    },
+                    "required": ["commodity", "start_date", "end_date"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "avg_procurement_cost_this_month",
+                "description": "Average procurement cost for a commodity in a month (YYYY-MM).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "commodity": {"type": "string"},
+                        "month": {"type": "string"},
+                        "force_refresh": {"type": "boolean"},
+                    },
+                    "required": ["commodity", "month"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "cross_commodity_ranking",
+                "description": "Rank commodities by average price for a month.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "month": {"type": "string"},
+                        "series": {"type": "string", "enum": ["market", "procurement"]},
+                        "metric": {"type": "string", "enum": ["avg"]},
+                        "force_refresh": {"type": "boolean"},
+                    },
+                    "required": ["month"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "forecast_price",
-                "description": "Forecast commodity price over a future horizon.",
+                "description": "Forecast commodity price over a horizon using historical series only.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "commodity": {"type": "string"},
                         "horizon_days": {"type": "integer"},
+                        "series": {"type": "string", "enum": ["market", "procurement"]},
+                        "force_refresh": {"type": "boolean"},
                     },
                     "required": ["commodity"],
                 },
@@ -363,20 +708,354 @@ def tool_schemas():
                         "commodity": {"type": "string"},
                         "pct_change": {"type": "number"},
                         "baseline_volume": {"type": "number"},
+                        "baseline_spend": {"type": "number"},
+                        "force_refresh": {"type": "boolean"},
                     },
                     "required": ["commodity", "pct_change"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "management_summary",
+                "description": "Provide a management summary for a commodity.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "commodity": {"type": "string"},
+                        "force_refresh": {"type": "boolean"},
+                    },
+                    "required": ["commodity"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_news",
+                "description": "Return news for a commodity if present on the data source; otherwise data-only insights.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "commodity": {"type": "string"},
+                        "force_refresh": {"type": "boolean"},
+                    },
+                    "required": ["commodity"],
                 },
             },
         },
     ]
 
 
-def run_tool(name: str, arguments: dict):
+def run_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    logger.info("run_tool name=%s arguments=%s", name, arguments)
     if name not in TOOL_REGISTRY:
         raise ValueError(f"Unknown tool: {name}")
     fn = TOOL_REGISTRY[name]
-    return fn(**arguments)
+    result = fn(**arguments)
+    logger.info("run_tool.done name=%s", name)
+    return result
 
 
-def stringify_tool_result(result: dict):
+def stringify_tool_result(result: Dict[str, Any]) -> str:
+    logger.debug("stringify_tool_result")
     return json.dumps(result, ensure_ascii=True)
+
+
+def _get_dataset(force_refresh: bool = False) -> Dict[str, Any]:
+    logger.debug("dataset.load force_refresh=%s", force_refresh)
+    now = time.time()
+    with _CACHE_LOCK:
+        if (
+            not force_refresh
+            and _DATA_CACHE.get("dataset") is not None
+            and now - _DATA_CACHE.get("ts", 0.0) < CACHE_TTL_SECONDS
+        ):
+            return _DATA_CACHE["dataset"]
+
+    dataset = _load_from_csv()
+    with _CACHE_LOCK:
+        _DATA_CACHE["dataset"] = dataset
+        _DATA_CACHE["ts"] = now
+    logger.info(
+        "dataset.loaded commodities=%s market_rows=%s procurement_rows=%s",
+        len(dataset.get("commodities", [])),
+        len(dataset.get("market", [])),
+        len(dataset.get("procurement", [])),
+    )
+    return dataset
+
+
+def _select_series(dataset: Dict[str, Any], series: str) -> pd.DataFrame:
+    if series == "procurement":
+        return dataset["procurement"]
+    return dataset["market"]
+
+
+def _parse_date(value: Optional[str]) -> Optional[date]:
+    if not value:
+        return None
+    if value in ("latest", "today"):
+        return None
+    if value == "yesterday":
+        return datetime.utcnow().date() - timedelta(days=1)
+    try:
+        return datetime.fromisoformat(value).date()
+    except ValueError:
+        return None
+
+
+def _parse_month(value: str) -> Tuple[Optional[date], Optional[date]]:
+    if not value or len(value) != 7:
+        return None, None
+    try:
+        year, month = value.split("-")
+        start = date(int(year), int(month), 1)
+    except ValueError:
+        return None, None
+    if start.month == 12:
+        end = date(start.year + 1, 1, 1) - timedelta(days=1)
+    else:
+        end = date(start.year, start.month + 1, 1) - timedelta(days=1)
+    return start, end
+
+
+def _get_price_from_series(df: pd.DataFrame, commodity: str, date_value: str, source: str) -> Dict[str, Any]:
+    canonical = _canonicalize_commodity(commodity)
+    df = df[df["commodity"] == canonical]
+    if df.empty:
+        return {
+            "commodity": canonical,
+            "price": None,
+            "currency": None,
+            "unit": None,
+            "as_of": None,
+            "source": source,
+            "notes": "no data for commodity",
+        }
+    available_dates = sorted(df["date"].unique())
+    target_date, note = _resolve_date(date_value, available_dates)
+    if target_date is None:
+        return {
+            "commodity": canonical,
+            "price": None,
+            "currency": None,
+            "unit": None,
+            "as_of": None,
+            "source": source,
+            "notes": "date not available",
+        }
+    row = df[df["date"] == target_date]
+    if row.empty:
+        return {
+            "commodity": canonical,
+            "price": None,
+            "currency": None,
+            "unit": None,
+            "as_of": target_date.isoformat(),
+            "source": source,
+            "notes": "date not available",
+        }
+    price = float(row.iloc[-1]["price"])
+    currency, unit = _series_metadata(row)
+    return {
+        "commodity": canonical,
+        "price": price,
+        "currency": currency,
+        "unit": unit,
+        "as_of": target_date.isoformat(),
+        "source": source,
+        "notes": note,
+    }
+
+
+def _resolve_date(date_value: Optional[str], available_dates: List[date]) -> Tuple[Optional[date], str]:
+    if not available_dates:
+        return None, "no dates available"
+    if date_value in (None, "", "latest", "today"):
+        return max(available_dates), "latest available"
+    if date_value == "yesterday":
+        target = max(available_dates) - timedelta(days=1)
+    else:
+        parsed = _parse_date(date_value)
+        if parsed is None:
+            return None, "invalid date"
+        target = parsed
+    if target in available_dates:
+        return target, "exact"
+    prior_dates = [d for d in available_dates if d <= target]
+    if prior_dates:
+        return max(prior_dates), "nearest available"
+    return None, "date not available"
+
+
+def _series_metadata(df: pd.DataFrame) -> Tuple[Optional[str], Optional[str]]:
+    currency = None
+    unit = None
+    if "currency" in df.columns and not df["currency"].dropna().empty:
+        currency = df["currency"].dropna().iloc[-1]
+    if "unit" in df.columns and not df["unit"].dropna().empty:
+        unit = df["unit"].dropna().iloc[-1]
+    return currency, unit
+
+
+def _canonicalize_commodity(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    text = str(value).strip().lower()
+    text = re.sub(r"[_\-]+", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return _SYNONYMS.get(text, text)
+
+
+def _pct_change(start: float, end: float) -> Optional[float]:
+    if start == 0:
+        return None
+    return round(((end - start) / start) * 100.0, 4)
+
+
+def _direction_from_pct(pct: Optional[float]) -> Optional[str]:
+    if pct is None:
+        return None
+    if pct > 0.2:
+        return "up"
+    if pct < -0.2:
+        return "down"
+    return "flat"
+
+
+def _data_only_movement(commodity: str, dataset: Dict[str, Any]) -> Dict[str, Any]:
+    df = dataset["market"]
+    canonical = _canonicalize_commodity(commodity)
+    subset = df[df["commodity"] == canonical].sort_values("date")
+    if subset.empty or len(subset) < 2:
+        return {"notes": "insufficient market history"}
+
+    recent = subset.tail(30)
+    start_price = float(recent.iloc[0]["price"])
+    end_price = float(recent.iloc[-1]["price"])
+    pct_change = _pct_change(start_price, end_price)
+
+    daily_pct = recent["price"].pct_change().dropna() * 100.0
+    volatility = float(daily_pct.std()) if not daily_pct.empty else None
+
+    return {
+        "window_days": len(recent),
+        "start_price": start_price,
+        "end_price": end_price,
+        "pct_change": pct_change,
+        "volatility_pct": volatility,
+    }
+
+
+def _contains_phrase(text: str, phrase: str) -> bool:
+    if not phrase:
+        return False
+    return re.search(r"\b" + re.escape(phrase) + r"\b", text) is not None
+
+
+def _load_from_csv() -> Dict[str, Any]:
+    logger.info("load_from_csv data_dir=%s", DATA_DIR)
+    market_df = _load_csv(MARKET_CSV)
+    procurement_df = _load_csv(PROCUREMENT_CSV)
+    meta = _load_meta()
+    news_items = _load_news()
+
+    meta.setdefault("source", "price-teal-gamma")
+    meta["date_range"] = {
+        "market": _date_range_from_df(market_df),
+        "procurement": _date_range_from_df(procurement_df),
+    }
+
+    commodities = sorted(set(market_df["commodity"].unique()).union(procurement_df["commodity"].unique()))
+
+    return {
+        "market": market_df,
+        "procurement": procurement_df,
+        "commodities": commodities,
+        "meta": meta,
+        "news": news_items,
+    }
+
+
+def _load_csv(path: str) -> pd.DataFrame:
+    logger.debug("load_csv path=%s", path)
+    if not os.path.exists(path):
+        logger.warning("load_csv.missing path=%s", path)
+        return pd.DataFrame(columns=["commodity", "date", "price", "currency", "unit"])
+    df = pd.read_csv(path)
+    if df.empty:
+        logger.warning("load_csv.empty path=%s", path)
+        return pd.DataFrame(columns=["commodity", "date", "price", "currency", "unit"])
+    df["date"] = pd.to_datetime(df["date"], utc=True, errors="coerce").dt.date
+    df["price"] = pd.to_numeric(df["price"], errors="coerce")
+    df["commodity"] = df["commodity"].apply(_canonicalize_commodity)
+    for col in ("currency", "unit"):
+        if col not in df.columns:
+            df[col] = None
+    df = df.dropna(subset=["commodity", "date", "price"])
+    result = df[["commodity", "date", "price", "currency", "unit"]].sort_values(
+        ["commodity", "date"]
+    )
+    logger.debug("load_csv.done path=%s rows=%s", path, len(result))
+    return result
+
+
+def _load_meta() -> Dict[str, Any]:
+    if not os.path.exists(META_JSON):
+        logger.warning("load_meta.missing path=%s", META_JSON)
+        return {"source": "price-teal-gamma", "captured_at": None, "endpoints": []}
+    try:
+        with open(META_JSON, "r", encoding="utf-8") as handle:
+            logger.debug("load_meta.ok path=%s", META_JSON)
+            return json.load(handle)
+    except json.JSONDecodeError:
+        logger.warning("load_meta.invalid path=%s", META_JSON)
+        return {"source": "price-teal-gamma", "captured_at": None, "endpoints": []}
+
+
+def _load_news() -> List[Dict[str, Any]]:
+    if not os.path.exists(NEWS_JSON):
+        logger.warning("load_news.missing path=%s", NEWS_JSON)
+        return []
+    try:
+        with open(NEWS_JSON, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, list) else []
+    except json.JSONDecodeError:
+        logger.warning("load_news.invalid path=%s", NEWS_JSON)
+        return []
+
+
+def build_source_report(dataset: Dict[str, Any]) -> str:
+    meta = dataset.get("meta", {})
+    commodities = dataset.get("commodities", [])
+    date_range = meta.get("date_range", {})
+    return (
+        "data_source_report "
+        f"commodities={commodities} "
+        f"market_range={date_range.get('market')} "
+        f"procurement_range={date_range.get('procurement')} "
+        f"data_dir={DATA_DIR}"
+    )
+
+
+def _date_range_from_df(df: pd.DataFrame) -> Tuple[Optional[str], Optional[str]]:
+    if df.empty:
+        return (None, None)
+    return (
+        df["date"].min().isoformat(),
+        df["date"].max().isoformat(),
+    )
+
+
+def _empty_dataset() -> Dict[str, Any]:
+    return {
+        "market": pd.DataFrame(columns=["commodity", "date", "price", "currency", "unit"]),
+        "procurement": pd.DataFrame(columns=["commodity", "date", "price", "currency", "unit"]),
+        "commodities": [],
+        "meta": {"source": "price-teal-gamma", "captured_at": None, "date_range": {}},
+        "news": [],
+    }
+

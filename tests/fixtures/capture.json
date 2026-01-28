@@ -1,0 +1,406 @@
+{
+  "source_url": "https://price-teal-gamma.vercel.app/",
+  "captured_at": "2026-01-28T10:00:00Z",
+  "responses": [
+    {
+      "url": "https://price-teal-gamma.vercel.app/api/market",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "marketPrices": [
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-20",
+            "price": 250.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-20",
+            "price": 400.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-20",
+            "price": 180.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-21",
+            "price": 251.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-21",
+            "price": 402.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-21",
+            "price": 180.5,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-22",
+            "price": 252.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-22",
+            "price": 404.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-22",
+            "price": 181.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-23",
+            "price": 253.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-23",
+            "price": 406.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-23",
+            "price": 181.5,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-24",
+            "price": 254.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-24",
+            "price": 408.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-24",
+            "price": 182.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-25",
+            "price": 255.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-25",
+            "price": 410.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-25",
+            "price": 182.5,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-26",
+            "price": 256.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-26",
+            "price": 412.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-26",
+            "price": 183.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-27",
+            "price": 257.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-27",
+            "price": 414.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-27",
+            "price": 183.5,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-28",
+            "price": 258.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-28",
+            "price": 416.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-28",
+            "price": 184.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          }
+        ]
+      }
+    },
+    {
+      "url": "https://price-teal-gamma.vercel.app/api/procurement",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": {
+        "procurementPrices": [
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-20",
+            "price": 245.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-20",
+            "price": 410.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-20",
+            "price": 175.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-21",
+            "price": 246.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-21",
+            "price": 411.5,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-21",
+            "price": 175.4,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-22",
+            "price": 247.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-22",
+            "price": 413.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-22",
+            "price": 175.8,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-23",
+            "price": 248.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-23",
+            "price": 414.5,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-23",
+            "price": 176.2,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-24",
+            "price": 249.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-24",
+            "price": 416.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-24",
+            "price": 176.6,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-25",
+            "price": 250.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-25",
+            "price": 417.5,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-25",
+            "price": 177.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-26",
+            "price": 251.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-26",
+            "price": 419.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-26",
+            "price": 177.4,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-27",
+            "price": 252.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-27",
+            "price": 420.5,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-27",
+            "price": 177.8,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Wheat",
+            "date": "2026-01-28",
+            "price": 253.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Sugar",
+            "date": "2026-01-28",
+            "price": 422.0,
+            "currency": "USD",
+            "unit": "USD/mt"
+          },
+          {
+            "commodity": "Corn",
+            "date": "2026-01-28",
+            "price": 178.2,
+            "currency": "USD",
+            "unit": "USD/mt"
+          }
+        ]
+      }
+    }
+  ]
+}

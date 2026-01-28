@@ -1,0 +1,19 @@
+{
+  "source_url": "https://price-teal-gamma.vercel.app/",
+  "captured_at": "2026-01-28T10:00:00Z",
+  "endpoints": [
+    "https://price-teal-gamma.vercel.app/api/market",
+    "https://price-teal-gamma.vercel.app/api/procurement"
+  ],
+  "source": "price-teal-gamma",
+  "date_range": {
+    "market": [
+      "2026-01-20",
+      "2026-01-28"
+    ],
+    "procurement": [
+      "2026-01-20",
+      "2026-01-28"
+    ]
+  }
+}

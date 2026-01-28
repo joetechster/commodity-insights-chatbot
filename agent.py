@@ -1,11 +1,12 @@
-import json
+﻿import json
 import logging
 import os
+import re
 import uuid
 
 import requests
 
-from tools import run_tool, stringify_tool_result, tool_schemas
+import tools
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3")
@@ -13,15 +14,16 @@ OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "3600"))
 
 logger = logging.getLogger("commodity_bot.agent")
 
-SYSTEM_PROMPT = """You are a Commodity Intelligence Chatbot.
+SYSTEM_PROMPT = """You are the Tolaram Commodity Intelligence Chatbot.
 Hard rules:
 1) Respond ONLY about the commodity mentioned by the user. Do not include multiple commodities unless explicitly requested.
 2) For ANY numeric facts (prices, percent changes, variances, forecasts, scenario deltas), you MUST call tools. Never guess numbers.
-3) Ask ONE concise clarifying question only if required parameters are missing (unit/currency/market/commodity ambiguity/date range/procurement window).
+3) Ask ONE concise clarifying question only if required parameters are missing (commodity ambiguity, date range, currency/unit).
 4) Every response must include 1-3 suggested follow-up questions aligned to the user's intent.
+5) Use only data returned by tools (which crawl the approved source). If news is unavailable from the source, say so and provide data-only movement insights.
 
 Output format:
-When you are done, respond with valid JSON:
+When you are done, respond with valid JSON only:
 {"answer_text": "...", "follow_ups": ["...","..."]}
 Do not include any other keys.
 """
@@ -31,22 +33,28 @@ class Agent:
     def __init__(self):
         self.model = OLLAMA_MODEL
         self.base_url = OLLAMA_URL.rstrip("/")
-        self.tools = tool_schemas()
+        self.tools = tools.tool_schemas()
+        self.max_iterations = 6
+        self.tool_exemptions = {
+            "list_commodities",
+            "resolve_commodity",
+            "cross_commodity_ranking",
+        }
+        logger.info("agent.init model=%s base_url=%s", self.model, self.base_url)
 
-    def _ollama_ping(self):
-        logger.info("ollama_ping.start")
+    def _ollama_ping(self) -> bool:
+        logger.debug("ollama_ping.start")
         try:
             response = requests.get(f"{self.base_url}/api/tags", timeout=5)
-            logger.info("ollama_ping.response status=%s", response.status_code)
             response.raise_for_status()
-            logger.info("ollama_ping.done")
+            logger.debug("ollama_ping.ok status=%s", response.status_code)
             return True
         except requests.exceptions.RequestException:
             logger.exception("ollama_ping.error")
             return False
 
     def _ollama_chat(self, messages):
-        logger.info("ollama_chat.start")
+        logger.debug("ollama_chat.start messages=%s", len(messages))
         payload = {
             "model": self.model,
             "messages": messages,
@@ -59,11 +67,9 @@ class Agent:
                 json=payload,
                 timeout=(5, OLLAMA_TIMEOUT),
             )
-            logger.info("ollama_chat.response status=%s", response.status_code)
             response.raise_for_status()
-            message = response.json()["message"]
-            logger.info("ollama_chat.done")
-            return message
+            logger.debug("ollama_chat.ok status=%s", response.status_code)
+            return response.json()["message"]
         except requests.exceptions.RequestException as exc:
             logger.exception("ollama_chat.error")
             raise RuntimeError(
@@ -71,6 +77,7 @@ class Agent:
             ) from exc
 
     def _parse_json_response(self, content: str, fallback_followups):
+        logger.debug("parse_json_response.start")
         try:
             data = json.loads(content)
             answer_text = data.get("answer_text", "").strip()
@@ -80,49 +87,93 @@ class Agent:
             follow_ups = [str(item).strip() for item in follow_ups if str(item).strip()]
             if not follow_ups:
                 follow_ups = fallback_followups
-            return answer_text or content, follow_ups
+            logger.debug("parse_json_response.ok followups=%s", len(follow_ups))
+            return answer_text or content, follow_ups[:3]
         except json.JSONDecodeError:
-            return content.strip(), fallback_followups
+            logger.debug("parse_json_response.fallback")
+            return content.strip(), fallback_followups[:3]
 
-    def _fallback_followups(self, message: str):
+    def _fallback_followups(self, message: str) -> list:
+        logger.debug("fallback_followups.start")
         msg = message.lower()
+        if "forecast" in msg or "next" in msg:
+            return [
+                "Extend the forecast horizon?",
+                "Estimate a downside scenario impact?",
+            ]
+        if "procurement" in msg or "market" in msg:
+            return [
+                "Show variance over time for the last month?",
+                "What is the latest procurement vs market difference?",
+            ]
         if "trend" in msg or "up" in msg or "down" in msg:
             return [
-                "Do you want a short news summary behind the move?",
-                "Compare procurement prices versus market for the same period?",
+                "Show the 30-day trend?",
+                "Compare procurement vs market for the same window?",
             ]
-        if "forecast" in msg or "next month" in msg:
+        if "news" in msg:
             return [
-                "Estimate the cost risk if prices rise?",
-                "Extend the forecast to a longer horizon?",
+                "Explain the latest price move with data-only insights?",
+                "Show the last 7 days of price history?",
             ]
-        if "procurement" in msg and "market" in msg:
+        if "rank" in msg or "most" in msg or "least" in msg:
             return [
-                "How much savings did procurement capture?",
-                "How long did procurement stay advantaged?",
-            ]
-        if "today" in msg:
-            return [
-                "Compare yesterday close vs today?",
-                "Show a seven-day trend?",
+                "Rank by procurement prices for the same month?",
+                "Show average prices for each commodity?",
             ]
         return [
-            "Compare last month vs this month?",
-            "How does procurement compare to market?",
+            "What is the current market price?",
+            "Compare procurement vs market?",
         ]
 
+    def _extract_allowed_commodities(self, message: str) -> list:
+        logger.debug("extract_allowed_commodities.start")
+        try:
+            commodity_list = tools.list_commodities().get("commodities", [])
+        except Exception:
+            commodity_list = []
+        allowed = tools.extract_commodity_mentions(message, commodity_list)
+        logger.debug("extract_allowed_commodities.done allowed=%s", allowed)
+        return allowed
+
+    def _validate_tool_call(self, tool_name: str, arguments: dict, allowed: list) -> tuple:
+        logger.debug("validate_tool_call tool=%s args=%s allowed=%s", tool_name, arguments, allowed)
+        if tool_name in self.tool_exemptions:
+            return True, None
+        commodity = arguments.get("commodity")
+        if commodity is None:
+            return True, None
+        if not allowed:
+            return False, {
+                "error": "commodity_not_specified",
+                "notes": "User did not specify a commodity. Ask a clarifying question.",
+            }
+        if not tools.is_commodity_allowed(commodity, allowed):
+            return False, {
+                "error": "commodity_not_allowed",
+                "notes": "Tool call blocked to enforce single-commodity responses.",
+                "allowed": allowed,
+            }
+        return True, None
+
+    def _needs_tool(self, content: str, tool_trace: list) -> bool:
+        if tool_trace:
+            return False
+        return bool(re.search(r"\d", content))
+
     def chat(self, session_id: str, message: str, sessions: dict):
+        logger.info("chat.start session_id=%s message_len=%s", session_id, len(message))
         if not session_id:
             session_id = str(uuid.uuid4())
         if session_id not in sessions:
             sessions[session_id] = [{"role": "system", "content": SYSTEM_PROMPT}]
 
-        logger.info("chat.start session_id=%s", session_id)
         sessions[session_id].append({"role": "user", "content": message})
         tool_trace = []
+        allowed = self._extract_allowed_commodities(message)
+        logger.info("chat.allowed_commodities session_id=%s allowed=%s", session_id, allowed)
 
         if not self._ollama_ping():
-            logger.info("chat.ollama_unavailable session_id=%s", session_id)
             return {
                 "session_id": session_id,
                 "answer_text": "Ollama is unreachable at http://localhost:11434.",
@@ -131,23 +182,19 @@ class Agent:
                     "Want to retry after starting Ollama?",
                 ],
                 "tool_trace": tool_trace,
+                "data_timestamp": tools.get_data_timestamp(),
             }
 
-        while True:
-            try:
-                assistant_message = self._ollama_chat(sessions[session_id])
-            except Exception as exc:
-                logger.info("chat.ollama_failed session_id=%s", session_id)
-                return {
-                    "session_id": session_id,
-                    "answer_text": str(exc),
-                    "follow_ups": [
-                        "Do you want to retry once Ollama is running?",
-                        "Should I answer using only procurement data?",
-                    ],
-                    "tool_trace": tool_trace,
-                }
+        for iteration in range(self.max_iterations):
+            logger.debug("chat.iteration session_id=%s iteration=%s", session_id, iteration + 1)
+            assistant_message = self._ollama_chat(sessions[session_id])
             tool_calls = assistant_message.get("tool_calls") or []
+            logger.debug(
+                "assistant.raw session_id=%s content=%s tool_calls=%s",
+                session_id,
+                assistant_message.get("content", ""),
+                len(tool_calls),
+            )
             sessions[session_id].append(
                 {
                     "role": "assistant",
@@ -157,37 +204,74 @@ class Agent:
             )
             if not tool_calls:
                 fallback_followups = self._fallback_followups(message)
-                answer_text, follow_ups = self._parse_json_response(
-                    assistant_message.get("content", ""), fallback_followups
+                content = assistant_message.get("content", "")
+                if self._needs_tool(content, tool_trace) and iteration < self.max_iterations - 1:
+                    logger.debug("chat.needs_tool session_id=%s", session_id)
+                    sessions[session_id].append(
+                        {
+                            "role": "system",
+                            "content": "Reminder: call tools for numeric facts before responding.",
+                        }
+                    )
+                    continue
+                answer_text, follow_ups = self._parse_json_response(content, fallback_followups)
+                logger.info(
+                    "assistant.final session_id=%s answer_text=%s follow_ups=%s",
+                    session_id,
+                    answer_text,
+                    follow_ups,
                 )
-                logger.info("chat.done session_id=%s", session_id)
+                logger.info("chat.done session_id=%s tool_calls=%s", session_id, len(tool_trace))
                 return {
                     "session_id": session_id,
                     "answer_text": answer_text,
                     "follow_ups": follow_ups[:3],
                     "tool_trace": tool_trace,
+                    "data_timestamp": tools.get_data_timestamp(),
                 }
 
             for call in tool_calls:
                 fn = call.get("function", {})
                 name = fn.get("name")
-                arguments_raw = fn.get("arguments") or "{}"
-                try:
-                    arguments = json.loads(arguments_raw)
-                except json.JSONDecodeError:
-                    arguments = {}
-                logger.info("tool.start session_id=%s tool=%s", session_id, name)
-                result = run_tool(name, arguments)
-                logger.info("tool.done session_id=%s tool=%s", session_id, name)
+                arguments_raw = fn.get("arguments") or {}
+                if isinstance(arguments_raw, dict):
+                    arguments = arguments_raw
+                else:
+                    try:
+                        arguments = json.loads(arguments_raw)
+                    except (json.JSONDecodeError, TypeError):
+                        arguments = {}
+
+                logger.info("tool.call session_id=%s tool=%s args=%s", session_id, name, arguments)
+                is_valid, error_payload = self._validate_tool_call(name, arguments, allowed)
+                if not is_valid:
+                    result = error_payload
+                else:
+                    try:
+                        result = tools.run_tool(name, arguments)
+                    except Exception as exc:
+                        result = {"error": "tool_failed", "notes": str(exc)}
+
+                logger.debug("tool.result session_id=%s tool=%s result=%s", session_id, name, result)
                 tool_trace.append({"tool": name, "arguments": arguments, "result": result})
                 sessions[session_id].append(
                     {
                         "role": "tool",
                         "tool_name": name,
-                        "content": stringify_tool_result(result),
+                        "content": tools.stringify_tool_result(result),
                     }
                 )
+                logger.info("tool.done session_id=%s tool=%s", session_id, name)
+
+        fallback_followups = self._fallback_followups(message)
+        logger.warning("chat.max_iterations session_id=%s", session_id)
+        return {
+            "session_id": session_id,
+            "answer_text": "Unable to complete request within tool call limit.",
+            "follow_ups": fallback_followups[:3],
+            "tool_trace": tool_trace,
+            "data_timestamp": tools.get_data_timestamp(),
+        }
 
 
 agent = Agent()
-
