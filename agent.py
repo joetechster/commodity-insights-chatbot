@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import uuid
+from datetime import datetime
 
 import requests
 
@@ -39,6 +40,11 @@ class Agent:
             "list_commodities",
             "resolve_commodity",
             "cross_commodity_ranking",
+        }
+        self.date_arg_tools = {
+            "get_market_price",
+            "get_procurement_price",
+            "compare_procurement_vs_market",
         }
         logger.info("agent.init model=%s base_url=%s", self.model, self.base_url)
 
@@ -161,6 +167,23 @@ class Agent:
             return False
         return bool(re.search(r"\d", content))
 
+    def _mentions_today(self, message: str) -> bool:
+        if not message:
+            return False
+        return bool(re.search(r"\\btoday\\b|today's|todays", message.lower()))
+
+    def _today_date(self) -> str:
+        return datetime.now().date().isoformat()
+
+    def _inject_today_date(self, tool_name: str, arguments: dict, today_requested: bool) -> dict:
+        if not today_requested or tool_name not in self.date_arg_tools:
+            return arguments
+        date_value = arguments.get("date")
+        if date_value in (None, "", "today", "latest"):
+            arguments["date"] = self._today_date()
+            logger.debug("tool.inject_date tool=%s date=%s", tool_name, arguments["date"])
+        return arguments
+
     def chat(self, session_id: str, message: str, sessions: dict):
         logger.info("chat.start session_id=%s message_len=%s", session_id, len(message))
         if not session_id:
@@ -171,6 +194,8 @@ class Agent:
         sessions[session_id].append({"role": "user", "content": message})
         tool_trace = []
         allowed = self._extract_allowed_commodities(message)
+        today_requested = self._mentions_today(message)
+        logger.debug("chat.today_requested session_id=%s today=%s", session_id, today_requested)
         logger.info("chat.allowed_commodities session_id=%s allowed=%s", session_id, allowed)
 
         if not self._ollama_ping():
@@ -242,6 +267,7 @@ class Agent:
                     except (json.JSONDecodeError, TypeError):
                         arguments = {}
 
+                arguments = self._inject_today_date(name, arguments, today_requested)
                 logger.info("tool.call session_id=%s tool=%s args=%s", session_id, name, arguments)
                 is_valid, error_payload = self._validate_tool_call(name, arguments, allowed)
                 if not is_valid:

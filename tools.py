@@ -99,19 +99,24 @@ def get_price_history(
     dataset = _get_dataset(force_refresh=force_refresh)
     df = _select_series(dataset, series)
     canonical = _canonicalize_commodity(commodity)
-    start = _parse_date(start_date)
-    end = _parse_date(end_date)
+    available_dates = sorted(df[df["commodity"] == canonical]["date"].unique().tolist())
+    start, end, note = _resolve_range(start_date, end_date, available_dates)
     if start is None or end is None:
         return {"points": [], "currency": None, "unit": None, "notes": "invalid date"}
-    if end < start:
-        start, end = end, start
     subset = df[(df["commodity"] == canonical) & (df["date"] >= start) & (df["date"] <= end)]
     points = [
         {"date": row["date"].isoformat(), "price": float(row["price"])}
         for _, row in subset.sort_values("date").iterrows()
     ]
     currency, unit = _series_metadata(subset)
-    return {"points": points, "currency": currency, "unit": unit}
+    return {
+        "points": points,
+        "currency": currency,
+        "unit": unit,
+        "resolved_start_date": start.isoformat(),
+        "resolved_end_date": end.isoformat(),
+        "notes": note,
+    }
 
 
 def trend_analysis(
@@ -194,18 +199,33 @@ def compare_procurement_vs_market(
             "interpretation": "insufficient data",
         }
 
+    common_dates = sorted(set(market_df["date"]).intersection(set(procurement_df["date"])))
+    if not common_dates:
+        return {
+            "variance_pct": None,
+            "market_price": None,
+            "procurement_price": None,
+            "interpretation": "no overlapping dates",
+        }
+
     if date in (None, "", "latest", "today"):
-        common_dates = set(market_df["date"]).intersection(set(procurement_df["date"]))
-        if not common_dates:
+        target_date = max(common_dates)
+        note = "latest available"
+    else:
+        parsed = _parse_date(date)
+        if parsed is None:
             return {
                 "variance_pct": None,
                 "market_price": None,
                 "procurement_price": None,
-                "interpretation": "no overlapping dates",
+                "interpretation": "invalid date",
             }
-        target_date = max(common_dates)
-    else:
-        target_date = _parse_date(date)
+        if parsed in common_dates:
+            target_date = parsed
+            note = "exact"
+        else:
+            target_date = min(common_dates, key=lambda d: abs((d - parsed).days))
+            note = "nearest available"
 
     market_row = market_df[market_df["date"] == target_date]
     procurement_row = procurement_df[procurement_df["date"] == target_date]
@@ -228,6 +248,8 @@ def compare_procurement_vs_market(
         "market_price": market_price,
         "procurement_price": procurement_price,
         "interpretation": interpretation,
+        "as_of": target_date.isoformat(),
+        "notes": note,
     }
 
 
@@ -248,12 +270,14 @@ def variance_over_time(
     market = dataset["market"]
     procurement = dataset["procurement"]
     canonical = _canonicalize_commodity(commodity)
-    start = _parse_date(start_date)
-    end = _parse_date(end_date)
+    common_dates = sorted(
+        set(market[market["commodity"] == canonical]["date"]).intersection(
+            set(procurement[procurement["commodity"] == canonical]["date"])
+        )
+    )
+    start, end, note = _resolve_range(start_date, end_date, common_dates)
     if start is None or end is None:
-        return {"points": [], "avg_variance_pct": None}
-    if end < start:
-        start, end = end, start
+        return {"points": [], "avg_variance_pct": None, "notes": "invalid date"}
 
     market = market[(market["commodity"] == canonical) & (market["date"] >= start) & (market["date"] <= end)]
     procurement = procurement[(procurement["commodity"] == canonical) & (procurement["date"] >= start) & (procurement["date"] <= end)]
@@ -268,7 +292,13 @@ def variance_over_time(
         for _, row in merged.iterrows()
     ]
     avg_variance = float(merged["variance_pct"].mean()) if not merged.empty else None
-    return {"points": points, "avg_variance_pct": avg_variance}
+    return {
+        "points": points,
+        "avg_variance_pct": avg_variance,
+        "resolved_start_date": start.isoformat(),
+        "resolved_end_date": end.isoformat(),
+        "notes": note,
+    }
 
 
 def avg_procurement_cost_this_month(
@@ -289,11 +319,34 @@ def avg_procurement_cost_this_month(
     if start is None:
         return {"avg": None, "currency": None, "unit": None, "records": 0}
     subset = df[(df["commodity"] == canonical) & (df["date"] >= start) & (df["date"] <= end)]
+    resolved_month = month
+    note = "exact"
     if subset.empty:
-        return {"avg": None, "currency": None, "unit": None, "records": 0}
+        months = sorted(
+            {
+                date(item.year, item.month, 1)
+                for item in df[df["commodity"] == canonical]["date"].dropna().tolist()
+            }
+        )
+        nearest = _nearest_month(start, months)
+        if nearest is None:
+            return {"avg": None, "currency": None, "unit": None, "records": 0}
+        resolved_month = f"{nearest.year:04d}-{nearest.month:02d}"
+        start, end = _parse_month(resolved_month)
+        subset = df[(df["commodity"] == canonical) & (df["date"] >= start) & (df["date"] <= end)]
+        note = "nearest available"
+        if subset.empty:
+            return {"avg": None, "currency": None, "unit": None, "records": 0}
     avg_value = float(subset["price"].mean())
     currency, unit = _series_metadata(subset)
-    return {"avg": avg_value, "currency": currency, "unit": unit, "records": int(subset.shape[0])}
+    return {
+        "avg": avg_value,
+        "currency": currency,
+        "unit": unit,
+        "records": int(subset.shape[0]),
+        "resolved_month": resolved_month,
+        "notes": note,
+    }
 
 
 def cross_commodity_ranking(
@@ -315,8 +368,19 @@ def cross_commodity_ranking(
     if start is None:
         return {"most_expensive": None, "least_expensive": None, "ranking": []}
     subset = df[(df["date"] >= start) & (df["date"] <= end)]
+    resolved_month = month
+    note = "exact"
     if subset.empty:
-        return {"most_expensive": None, "least_expensive": None, "ranking": []}
+        months = sorted({date(item.year, item.month, 1) for item in df["date"].dropna().tolist()})
+        nearest = _nearest_month(start, months)
+        if nearest is None:
+            return {"most_expensive": None, "least_expensive": None, "ranking": []}
+        resolved_month = f"{nearest.year:04d}-{nearest.month:02d}"
+        start, end = _parse_month(resolved_month)
+        subset = df[(df["date"] >= start) & (df["date"] <= end)]
+        note = "nearest available"
+        if subset.empty:
+            return {"most_expensive": None, "least_expensive": None, "ranking": []}
 
     grouped = subset.groupby("commodity")["price"].mean().sort_values(ascending=False)
     ranking = []
@@ -334,7 +398,13 @@ def cross_commodity_ranking(
 
     most_expensive = ranking[0] if ranking else None
     least_expensive = ranking[-1] if ranking else None
-    return {"most_expensive": most_expensive, "least_expensive": least_expensive, "ranking": ranking}
+    return {
+        "most_expensive": most_expensive,
+        "least_expensive": least_expensive,
+        "ranking": ranking,
+        "resolved_month": resolved_month,
+        "notes": note,
+    }
 
 
 def forecast_price(
@@ -821,6 +891,29 @@ def _parse_month(value: str) -> Tuple[Optional[date], Optional[date]]:
     return start, end
 
 
+def _resolve_range(
+    start_value: str,
+    end_value: str,
+    available_dates: List[date],
+) -> Tuple[Optional[date], Optional[date], str]:
+    if not available_dates:
+        return None, None, "no dates available"
+    start_date, start_note = _resolve_date(start_value, available_dates)
+    end_date, end_note = _resolve_date(end_value, available_dates)
+    if start_date is None or end_date is None:
+        return None, None, "invalid date"
+    if end_date < start_date:
+        start_date, end_date = end_date, start_date
+    note = f"start={start_note}; end={end_note}"
+    return start_date, end_date, note
+
+
+def _nearest_month(target: date, available_months: List[date]) -> Optional[date]:
+    if not available_months:
+        return None
+    return min(available_months, key=lambda d: abs((d.year - target.year) * 12 + (d.month - target.month)))
+
+
 def _get_price_from_series(df: pd.DataFrame, commodity: str, date_value: str, source: str) -> Dict[str, Any]:
     canonical = _canonicalize_commodity(commodity)
     df = df[df["commodity"] == canonical]
@@ -884,10 +977,8 @@ def _resolve_date(date_value: Optional[str], available_dates: List[date]) -> Tup
         target = parsed
     if target in available_dates:
         return target, "exact"
-    prior_dates = [d for d in available_dates if d <= target]
-    if prior_dates:
-        return max(prior_dates), "nearest available"
-    return None, "date not available"
+    nearest = min(available_dates, key=lambda d: abs((d - target).days))
+    return nearest, "nearest available"
 
 
 def _series_metadata(df: pd.DataFrame) -> Tuple[Optional[str], Optional[str]]:
