@@ -10,7 +10,7 @@ import requests
 import tools
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:1b")
 OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "3600"))
 
 logger = logging.getLogger("commodity_bot.agent")
@@ -28,6 +28,15 @@ When you are done, respond with valid JSON only:
 {"answer_text": "...", "follow_ups": ["...","..."]}
 Do not include any other keys.
 """
+
+
+def _preview(text: str, limit: int = 200) -> str:
+    if text is None:
+        return ""
+    sanitized = str(text).replace("\n", "\\n")
+    if len(sanitized) > limit:
+        return f"{sanitized[:limit]}...(truncated)"
+    return sanitized
 
 
 class Agent:
@@ -73,6 +82,12 @@ class Agent:
                 json=payload,
                 timeout=(5, OLLAMA_TIMEOUT),
             )
+            if response.status_code >= 400:
+                logger.error(
+                    "ollama_chat.http_error status=%s body=%s",
+                    response.status_code,
+                    _preview(response.text, 500),
+                )
             response.raise_for_status()
             logger.debug("ollama_chat.ok status=%s", response.status_code)
             return response.json()["message"]
@@ -212,7 +227,23 @@ class Agent:
 
         for iteration in range(self.max_iterations):
             logger.debug("chat.iteration session_id=%s iteration=%s", session_id, iteration + 1)
-            assistant_message = self._ollama_chat(sessions[session_id])
+            try:
+                assistant_message = self._ollama_chat(sessions[session_id])
+            except RuntimeError as exc:
+                logger.error("chat.ollama_error session_id=%s error=%s", session_id, exc)
+                return {
+                    "session_id": session_id,
+                    "answer_text": (
+                        "Ollama returned an error while processing the request. "
+                        "Check the model name and that it supports tool calling."
+                    ),
+                    "follow_ups": [
+                        "Should I switch back to a tool-calling model?",
+                        "Do you want to keep this model and disable tools?",
+                    ],
+                    "tool_trace": tool_trace,
+                    "data_timestamp": tools.get_data_timestamp(),
+                }
             tool_calls = assistant_message.get("tool_calls") or []
             logger.debug(
                 "assistant.raw session_id=%s content=%s tool_calls=%s",
