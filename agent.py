@@ -10,7 +10,7 @@ import requests
 import tools
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b")
 OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "3600"))
 
 logger = logging.getLogger("commodity_bot.agent")
