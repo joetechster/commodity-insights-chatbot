@@ -24,10 +24,13 @@ FX_ALLOW_LIVE = os.getenv("FX_ALLOW_LIVE", "1").strip().lower() in {"1", "true",
 FX_API_PROVIDER = os.getenv("FX_API_PROVIDER", "frankfurter").strip().lower()
 FX_API_URL = os.getenv("FX_API_URL", "https://api.frankfurter.app").rstrip("/")
 FX_API_TIMEOUT = float(os.getenv("FX_API_TIMEOUT", "10"))
+FX_FALLBACK_PROVIDER = os.getenv("FX_FALLBACK_PROVIDER", "fxratesapi").strip().lower()
+FX_FALLBACK_URL = os.getenv("FX_FALLBACK_URL", "https://api.fxratesapi.com").rstrip("/")
 
 _DATA_CACHE: Dict[str, Any] = {"dataset": None, "ts": 0.0}
 _CACHE_LOCK = threading.Lock()
 _FX_LIVE_CACHE: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+_FX_UNSUPPORTED_PAIRS: set = set()
 
 _SYNONYMS = {
     "soya": "soybeans",
@@ -253,14 +256,48 @@ def compare_procurement_vs_market(
             "interpretation": "date not available",
         }
 
-    market_price = float(market_row.iloc[-1]["price"])
-    procurement_price = float(procurement_row.iloc[-1]["price"])
-    market_currency, market_unit = _series_metadata(market_row)
-    procurement_currency, procurement_unit = _series_metadata(procurement_row)
+    market_price_raw = float(market_row.iloc[-1]["price"])
+    procurement_price_raw = float(procurement_row.iloc[-1]["price"])
+    market_currency_raw, market_unit_raw = _series_metadata(market_row)
+    procurement_currency_raw, procurement_unit_raw = _series_metadata(procurement_row)
 
-    market_measure = _measure_unit(market_unit)
-    procurement_measure = _measure_unit(procurement_unit)
-    converted_price, unit_factor = _convert_price_per_unit(procurement_price, procurement_measure, market_measure)
+    market_meta, market_err = _normalize_price_metadata(
+        market_price_raw,
+        market_currency_raw,
+        market_unit_raw,
+    )
+    procurement_meta, procurement_err = _normalize_price_metadata(
+        procurement_price_raw,
+        procurement_currency_raw,
+        procurement_unit_raw,
+    )
+    if market_err or procurement_err or market_meta is None or procurement_meta is None:
+        return {
+            "variance_pct": None,
+            "market_price": market_price_raw,
+            "procurement_price": procurement_price_raw,
+            "market_currency": market_currency_raw,
+            "market_unit": market_unit_raw,
+            "procurement_currency": procurement_currency_raw,
+            "procurement_unit": procurement_unit_raw,
+            "interpretation": market_err or procurement_err or "invalid price metadata",
+            "as_of": target_date.isoformat(),
+            "notes": note,
+            "comparable": False,
+        }
+
+    market_price = market_meta["price"]
+    procurement_price = procurement_meta["price"]
+    market_currency = market_meta["currency"]
+    market_unit = market_meta["unit"]
+    procurement_currency = procurement_meta["currency"]
+    procurement_unit = procurement_meta["unit"]
+
+    converted_price, unit_factor = _convert_price_per_unit(
+        market_price,
+        market_meta["measure_unit"],
+        procurement_meta["measure_unit"],
+    )
     if converted_price is None:
         return {
             "variance_pct": None,
@@ -277,8 +314,8 @@ def compare_procurement_vs_market(
         }
 
     fx_used, fx_meta, fx_error = _resolve_fx_for_pair(
-        procurement_currency,
         market_currency,
+        procurement_currency,
         target_date,
         fx_rate,
         fx_base,
@@ -300,14 +337,14 @@ def compare_procurement_vs_market(
             "comparable": False,
         }
         if fx_error == "fx rate required":
-            payload["fx_needed"] = {"base": procurement_currency, "quote": market_currency}
+            payload["fx_needed"] = {"base": market_currency, "quote": procurement_currency}
         return payload
 
-    converted_procurement_price = converted_price
+    converted_market_price = converted_price
     if fx_used is not None:
-        converted_procurement_price = converted_procurement_price * fx_used
+        converted_market_price = converted_market_price * fx_used
 
-    variance_pct = _pct_change(market_price, converted_procurement_price)
+    variance_pct = _pct_change(converted_market_price, procurement_price)
     interpretation = "procurement above market" if variance_pct > 0 else "procurement below market"
 
     return {
@@ -318,9 +355,9 @@ def compare_procurement_vs_market(
         "market_unit": market_unit,
         "procurement_currency": procurement_currency,
         "procurement_unit": procurement_unit,
-        "converted_procurement_price": converted_procurement_price,
-        "converted_currency": market_currency,
-        "converted_unit": market_unit,
+        "converted_market_price": converted_market_price,
+        "converted_currency": procurement_currency,
+        "converted_unit": procurement_unit,
         "unit_conversion_factor": unit_factor,
         "fx_rate": fx_meta.get("rate") if fx_meta else None,
         "fx_base": fx_meta.get("base") if fx_meta else None,
@@ -374,14 +411,51 @@ def compare_procurement_vs_market_by_month(
         if market_month.empty or procurement_month.empty:
             continue
 
-        market_avg = float(market_month["price"].mean())
-        procurement_avg = float(procurement_month["price"].mean())
-        market_currency, market_unit = _series_metadata(market_month)
-        procurement_currency, procurement_unit = _series_metadata(procurement_month)
+        market_avg_raw = float(market_month["price"].mean())
+        procurement_avg_raw = float(procurement_month["price"].mean())
+        market_currency_raw, market_unit_raw = _series_metadata(market_month)
+        procurement_currency_raw, procurement_unit_raw = _series_metadata(procurement_month)
 
-        market_measure = _measure_unit(market_unit)
-        procurement_measure = _measure_unit(procurement_unit)
-        converted_price, unit_factor = _convert_price_per_unit(procurement_avg, procurement_measure, market_measure)
+        market_meta, market_err = _normalize_price_metadata(
+            market_avg_raw,
+            market_currency_raw,
+            market_unit_raw,
+        )
+        procurement_meta, procurement_err = _normalize_price_metadata(
+            procurement_avg_raw,
+            procurement_currency_raw,
+            procurement_unit_raw,
+        )
+        if market_err or procurement_err or market_meta is None or procurement_meta is None:
+            comparisons.append(
+                {
+                    "month": month_start.isoformat()[:7],
+                    "market_avg": market_avg_raw,
+                    "procurement_avg": procurement_avg_raw,
+                    "market_currency": market_currency_raw,
+                    "market_unit": market_unit_raw,
+                    "procurement_currency": procurement_currency_raw,
+                    "procurement_unit": procurement_unit_raw,
+                    "market_records": int(market_month.shape[0]),
+                    "procurement_records": int(procurement_month.shape[0]),
+                    "interpretation": market_err or procurement_err or "invalid price metadata",
+                    "comparable": False,
+                }
+            )
+            continue
+
+        market_avg = market_meta["price"]
+        procurement_avg = procurement_meta["price"]
+        market_currency = market_meta["currency"]
+        market_unit = market_meta["unit"]
+        procurement_currency = procurement_meta["currency"]
+        procurement_unit = procurement_meta["unit"]
+
+        converted_price, unit_factor = _convert_price_per_unit(
+            market_avg,
+            market_meta["measure_unit"],
+            procurement_meta["measure_unit"],
+        )
         if converted_price is None:
             comparisons.append(
                 {
@@ -401,8 +475,8 @@ def compare_procurement_vs_market_by_month(
             continue
 
         fx_used, fx_meta, fx_error = _resolve_fx_for_pair(
-            procurement_currency,
             market_currency,
+            procurement_currency,
             month_start,
             fx_rate,
             fx_base,
@@ -424,15 +498,15 @@ def compare_procurement_vs_market_by_month(
                 "comparable": False,
             }
             if fx_error == "fx rate required":
-                entry["fx_needed"] = {"base": procurement_currency, "quote": market_currency}
+                entry["fx_needed"] = {"base": market_currency, "quote": procurement_currency}
             comparisons.append(entry)
             continue
 
-        converted_procurement_price = converted_price
+        converted_market_price = converted_price
         if fx_used is not None:
-            converted_procurement_price = converted_procurement_price * fx_used
+            converted_market_price = converted_market_price * fx_used
 
-        variance_pct = _pct_change(market_avg, converted_procurement_price)
+        variance_pct = _pct_change(converted_market_price, procurement_avg)
         interpretation = "procurement above market" if variance_pct > 0 else "procurement below market"
 
         comparisons.append(
@@ -444,9 +518,9 @@ def compare_procurement_vs_market_by_month(
                 "market_unit": market_unit,
                 "procurement_currency": procurement_currency,
                 "procurement_unit": procurement_unit,
-                "converted_procurement_avg": converted_procurement_price,
-                "converted_currency": market_currency,
-                "converted_unit": market_unit,
+                "converted_market_avg": converted_market_price,
+                "converted_currency": procurement_currency,
+                "converted_unit": procurement_unit,
                 "unit_conversion_factor": unit_factor,
                 "fx_rate": fx_meta.get("rate") if fx_meta else None,
                 "fx_base": fx_meta.get("base") if fx_meta else None,
@@ -1265,11 +1339,16 @@ def _normalize_measure_unit(unit: Optional[str]) -> Optional[str]:
         "kgs": "kg",
         "kilogram": "kg",
         "kilograms": "kg",
+        "lb": "lb",
+        "lbs": "lb",
+        "pound": "lb",
+        "pounds": "lb",
         "tonne": "tonne",
         "tonnes": "tonne",
         "tons": "tonne",
         "ton": "tonne",
         "t": "tonne",
+        "mt": "tonne",
     }
     return mapping.get(text, text)
 
@@ -1281,11 +1360,62 @@ def _convert_price_per_unit(price: float, from_unit: Optional[str], to_unit: Opt
     to_norm = _normalize_measure_unit(to_unit)
     if from_norm == to_norm:
         return float(price), 1.0
-    unit_to_kg = {"kg": 1.0, "tonne": 1000.0}
+    unit_to_kg = {"kg": 1.0, "tonne": 1000.0, "lb": 0.45359237}
     if from_norm in unit_to_kg and to_norm in unit_to_kg:
         factor = unit_to_kg[to_norm] / unit_to_kg[from_norm]
         return float(price) * factor, factor
     return None, None
+
+
+def _normalize_price_metadata(
+    price: float,
+    currency: Optional[str],
+    unit: Optional[str],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    if price is None:
+        return None, "missing price"
+    currency_norm = currency.upper() if currency else None
+    unit_text = str(unit).strip().lower() if unit else None
+    unit_currency = None
+    measure = None
+    if unit_text:
+        if "/" in unit_text:
+            unit_currency, measure = unit_text.split("/", 1)
+            unit_currency = unit_currency.strip()
+            measure = measure.strip()
+        else:
+            measure = unit_text.strip()
+    note = None
+    if unit_currency in ("cent", "cents"):
+        if not currency_norm:
+            return None, "missing currency for cents unit"
+        price = float(price) / 100.0
+        unit_currency = currency_norm
+        note = "cents to currency"
+    elif unit_currency:
+        unit_currency = unit_currency.upper()
+        if currency_norm and unit_currency != currency_norm:
+            return None, "currency mismatch in unit"
+        if not currency_norm:
+            currency_norm = unit_currency
+
+    measure_norm = _normalize_measure_unit(measure)
+    unit_norm = None
+    if currency_norm and measure_norm:
+        unit_norm = f"{currency_norm}/{measure_norm}"
+    elif unit:
+        unit_norm = str(unit)
+
+    return (
+        {
+            "price": float(price),
+            "currency": currency_norm,
+            "unit": unit_norm,
+            "measure_unit": measure_norm,
+            "note": note,
+        },
+        None,
+    )
 
 
 def _resolve_fx_for_pair(
@@ -1336,11 +1466,26 @@ def _fetch_fx_rate_live(base: str, quote: str, target_date: date) -> Optional[Di
     cached = _FX_LIVE_CACHE.get(cache_key)
     if cached:
         return dict(cached)
+    latest_key = (base.upper(), quote.upper(), "latest")
+    latest_cached = _FX_LIVE_CACHE.get(latest_key)
+    if latest_cached:
+        return dict(latest_cached)
     if FX_API_PROVIDER == "frankfurter":
-        result = _fetch_fx_rate_frankfurter(base, quote, target_date)
+        if (base.upper(), quote.upper()) in _FX_UNSUPPORTED_PAIRS:
+            result = None
+        else:
+            result = _fetch_fx_rate_frankfurter(base, quote, target_date)
         if result:
             _FX_LIVE_CACHE[cache_key] = dict(result)
-        return result
+            return result
+        if FX_FALLBACK_PROVIDER:
+            fallback = _fetch_fx_rate_fxratesapi_latest(base, quote)
+            if fallback:
+                _FX_LIVE_CACHE[cache_key] = dict(fallback)
+                if fallback.get("note") == "latest rate used":
+                    _FX_LIVE_CACHE[latest_key] = dict(fallback)
+                return fallback
+        return None
     logger.warning("fx.live.unsupported provider=%s", FX_API_PROVIDER)
     return None
 
@@ -1354,6 +1499,14 @@ def _fetch_fx_rate_frankfurter(base: str, quote: str, target_date: date) -> Opti
         response = requests.get(url, params=params, timeout=FX_API_TIMEOUT)
         response.raise_for_status()
         payload = response.json()
+    except requests.HTTPError as exc:
+        status = getattr(exc.response, "status_code", None)
+        if status == 404:
+            _FX_UNSUPPORTED_PAIRS.add((base_ccy, quote_ccy))
+            logger.info("fx.live.unsupported provider=frankfurter base=%s quote=%s", base_ccy, quote_ccy)
+            return None
+        logger.exception("fx.live.error provider=frankfurter base=%s quote=%s", base_ccy, quote_ccy)
+        return None
     except requests.RequestException:
         logger.exception("fx.live.error provider=frankfurter base=%s quote=%s", base_ccy, quote_ccy)
         return None
@@ -1370,6 +1523,53 @@ def _fetch_fx_rate_frankfurter(base: str, quote: str, target_date: date) -> Opti
         "as_of": as_of,
         "source": "frankfurter",
         "note": "live api",
+    }
+
+
+def _fetch_fx_rate_fxratesapi_latest(base: str, quote: str) -> Optional[Dict[str, Any]]:
+    base_ccy = base.upper()
+    quote_ccy = quote.upper()
+    url = f"{FX_FALLBACK_URL}/latest"
+    params = {"base": base_ccy, "symbols": quote_ccy}
+    try:
+        response = requests.get(url, params=params, timeout=FX_API_TIMEOUT)
+        response.raise_for_status()
+        payload = response.json()
+    except requests.RequestException:
+        logger.exception("fx.live.error provider=fxratesapi base=%s quote=%s", base_ccy, quote_ccy)
+        return None
+    if not payload.get("success", True):
+        logger.warning("fx.live.failure provider=fxratesapi base=%s quote=%s", base_ccy, quote_ccy)
+        return None
+    rates = payload.get("rates") or {}
+    if quote_ccy not in rates:
+        # Try inverse
+        params = {"base": quote_ccy, "symbols": base_ccy}
+        try:
+            response = requests.get(url, params=params, timeout=FX_API_TIMEOUT)
+            response.raise_for_status()
+            payload = response.json()
+        except requests.RequestException:
+            logger.exception("fx.live.error provider=fxratesapi base=%s quote=%s", quote_ccy, base_ccy)
+            return None
+        rates = payload.get("rates") or {}
+        if base_ccy not in rates:
+            logger.warning("fx.live.missing_rate provider=fxratesapi base=%s quote=%s", base_ccy, quote_ccy)
+            return None
+        rate = float(rates[base_ccy])
+        if rate == 0:
+            return None
+        rate = 1.0 / rate
+    else:
+        rate = float(rates[quote_ccy])
+    as_of = payload.get("date") or payload.get("timestamp")
+    return {
+        "rate": rate,
+        "base": base_ccy,
+        "quote": quote_ccy,
+        "as_of": as_of,
+        "source": "fxratesapi",
+        "note": "latest rate used",
     }
 
 

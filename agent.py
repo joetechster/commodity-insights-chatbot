@@ -40,6 +40,8 @@ B2) CURRENCY/UNIT REQUIRED
 - When reporting any price or variance, always include the currency and unit from the tool output.
 - If market vs procurement currencies differ, use the tool-provided FX conversion (or ask the user for an FX rate) before computing variance.
 - If units are not convertible, say they are not directly comparable and do NOT compute a variance.
+- When FX conversion is used, include the FX rate and its as-of date/source in the response.
+- Present comparison values in procurement units/currency after conversion.
 
 B3) COMPARISONS WITHOUT DATES
 - If the user asks to compare procurement vs market (e.g., "as against") and no date is given, return comparisons for all available months.
