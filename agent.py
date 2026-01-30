@@ -41,6 +41,12 @@ B2) CURRENCY/UNIT REQUIRED
 - If market vs procurement currencies differ, use the tool-provided FX conversion (or ask the user for an FX rate) before computing variance.
 - If units are not convertible, say they are not directly comparable and do NOT compute a variance.
 
+B3) COMPARISONS WITHOUT DATES
+- If the user asks to compare procurement vs market (e.g., "as against") and no date is given, return comparisons for all available months.
+
+B4) COMPARISON OUTPUT FORMAT
+- When presenting comparisons, favor a concise table with clear column headers (including currency/unit) so results are easy to verify.
+
 C) “LATEST / CURRENT / TODAY” ALWAYS REQUIRES A TOOL CALL
 - If the user asks for “latest/current/today/now” price (or any equivalent), ALWAYS call the price tool first.
 - Do NOT ask for a date unless the tool requires it.

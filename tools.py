@@ -27,6 +27,7 @@ FX_API_TIMEOUT = float(os.getenv("FX_API_TIMEOUT", "10"))
 
 _DATA_CACHE: Dict[str, Any] = {"dataset": None, "ts": 0.0}
 _CACHE_LOCK = threading.Lock()
+_FX_LIVE_CACHE: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
 
 _SYNONYMS = {
     "soya": "soybeans",
@@ -275,72 +276,32 @@ def compare_procurement_vs_market(
             "comparable": False,
         }
 
-    fx_used = None
-    fx_meta = None
-    if market_currency and procurement_currency and market_currency != procurement_currency:
-        if fx_rate is not None:
-            base = (fx_base or procurement_currency).upper()
-            quote = (fx_quote or market_currency).upper()
-            rate = float(fx_rate)
-            if base == market_currency and quote == procurement_currency:
-                if rate == 0:
-                    return {
-                        "variance_pct": None,
-                        "market_price": market_price,
-                        "procurement_price": procurement_price,
-                        "market_currency": market_currency,
-                        "market_unit": market_unit,
-                        "procurement_currency": procurement_currency,
-                        "procurement_unit": procurement_unit,
-                        "interpretation": "invalid fx rate",
-                        "as_of": target_date.isoformat(),
-                        "notes": note,
-                        "comparable": False,
-                    }
-                rate = 1.0 / rate
-                base = procurement_currency
-                quote = market_currency
-            if base != procurement_currency or quote != market_currency:
-                return {
-                    "variance_pct": None,
-                    "market_price": market_price,
-                    "procurement_price": procurement_price,
-                    "market_currency": market_currency,
-                    "market_unit": market_unit,
-                    "procurement_currency": procurement_currency,
-                    "procurement_unit": procurement_unit,
-                    "interpretation": "fx rate currency mismatch",
-                    "as_of": target_date.isoformat(),
-                    "notes": note,
-                    "comparable": False,
-                }
-            fx_used = rate
-            fx_meta = {
-                "rate": rate,
-                "base": base,
-                "quote": quote,
-                "as_of": target_date.isoformat(),
-                "source": "user",
-                "note": "user provided",
-            }
-        else:
-            fx_meta = _get_fx_rate(procurement_currency, market_currency, target_date, dataset.get("fx_rates"))
-            if not fx_meta:
-                return {
-                    "variance_pct": None,
-                    "market_price": market_price,
-                    "procurement_price": procurement_price,
-                    "market_currency": market_currency,
-                    "market_unit": market_unit,
-                    "procurement_currency": procurement_currency,
-                    "procurement_unit": procurement_unit,
-                    "interpretation": "fx rate required",
-                    "as_of": target_date.isoformat(),
-                    "notes": note,
-                    "comparable": False,
-                    "fx_needed": {"base": procurement_currency, "quote": market_currency},
-                }
-            fx_used = float(fx_meta["rate"])
+    fx_used, fx_meta, fx_error = _resolve_fx_for_pair(
+        procurement_currency,
+        market_currency,
+        target_date,
+        fx_rate,
+        fx_base,
+        fx_quote,
+        dataset.get("fx_rates"),
+    )
+    if fx_error:
+        payload = {
+            "variance_pct": None,
+            "market_price": market_price,
+            "procurement_price": procurement_price,
+            "market_currency": market_currency,
+            "market_unit": market_unit,
+            "procurement_currency": procurement_currency,
+            "procurement_unit": procurement_unit,
+            "interpretation": fx_error,
+            "as_of": target_date.isoformat(),
+            "notes": note,
+            "comparable": False,
+        }
+        if fx_error == "fx rate required":
+            payload["fx_needed"] = {"base": procurement_currency, "quote": market_currency}
+        return payload
 
     converted_procurement_price = converted_price
     if fx_used is not None:
@@ -371,6 +332,142 @@ def compare_procurement_vs_market(
         "as_of": target_date.isoformat(),
         "notes": note,
         "comparable": True,
+    }
+
+
+def compare_procurement_vs_market_by_month(
+    commodity: str,
+    force_refresh: bool = False,
+    fx_rate: Optional[float] = None,
+    fx_base: Optional[str] = None,
+    fx_quote: Optional[str] = None,
+) -> Dict[str, Any]:
+    logger.debug(
+        "compare_procurement_vs_market_by_month commodity=%s force_refresh=%s",
+        commodity,
+        force_refresh,
+    )
+    dataset = _get_dataset(force_refresh=force_refresh)
+    market = dataset["market"]
+    procurement = dataset["procurement"]
+    canonical = _canonicalize_commodity(commodity)
+
+    market_df = market[market["commodity"] == canonical]
+    procurement_df = procurement[procurement["commodity"] == canonical]
+
+    if market_df.empty or procurement_df.empty:
+        return {"commodity": canonical, "comparisons": [], "notes": "insufficient data"}
+
+    market_df = market_df.copy()
+    procurement_df = procurement_df.copy()
+    market_df["month"] = market_df["date"].apply(lambda d: date(d.year, d.month, 1))
+    procurement_df["month"] = procurement_df["date"].apply(lambda d: date(d.year, d.month, 1))
+
+    common_months = sorted(set(market_df["month"]).intersection(set(procurement_df["month"])))
+    if not common_months:
+        return {"commodity": canonical, "comparisons": [], "notes": "no overlapping months"}
+
+    comparisons: List[Dict[str, Any]] = []
+    for month_start in common_months:
+        market_month = market_df[market_df["month"] == month_start]
+        procurement_month = procurement_df[procurement_df["month"] == month_start]
+        if market_month.empty or procurement_month.empty:
+            continue
+
+        market_avg = float(market_month["price"].mean())
+        procurement_avg = float(procurement_month["price"].mean())
+        market_currency, market_unit = _series_metadata(market_month)
+        procurement_currency, procurement_unit = _series_metadata(procurement_month)
+
+        market_measure = _measure_unit(market_unit)
+        procurement_measure = _measure_unit(procurement_unit)
+        converted_price, unit_factor = _convert_price_per_unit(procurement_avg, procurement_measure, market_measure)
+        if converted_price is None:
+            comparisons.append(
+                {
+                    "month": month_start.isoformat()[:7],
+                    "market_avg": market_avg,
+                    "procurement_avg": procurement_avg,
+                    "market_currency": market_currency,
+                    "market_unit": market_unit,
+                    "procurement_currency": procurement_currency,
+                    "procurement_unit": procurement_unit,
+                    "market_records": int(market_month.shape[0]),
+                    "procurement_records": int(procurement_month.shape[0]),
+                    "interpretation": "unit mismatch",
+                    "comparable": False,
+                }
+            )
+            continue
+
+        fx_used, fx_meta, fx_error = _resolve_fx_for_pair(
+            procurement_currency,
+            market_currency,
+            month_start,
+            fx_rate,
+            fx_base,
+            fx_quote,
+            dataset.get("fx_rates"),
+        )
+        if fx_error:
+            entry = {
+                "month": month_start.isoformat()[:7],
+                "market_avg": market_avg,
+                "procurement_avg": procurement_avg,
+                "market_currency": market_currency,
+                "market_unit": market_unit,
+                "procurement_currency": procurement_currency,
+                "procurement_unit": procurement_unit,
+                "market_records": int(market_month.shape[0]),
+                "procurement_records": int(procurement_month.shape[0]),
+                "interpretation": fx_error,
+                "comparable": False,
+            }
+            if fx_error == "fx rate required":
+                entry["fx_needed"] = {"base": procurement_currency, "quote": market_currency}
+            comparisons.append(entry)
+            continue
+
+        converted_procurement_price = converted_price
+        if fx_used is not None:
+            converted_procurement_price = converted_procurement_price * fx_used
+
+        variance_pct = _pct_change(market_avg, converted_procurement_price)
+        interpretation = "procurement above market" if variance_pct > 0 else "procurement below market"
+
+        comparisons.append(
+            {
+                "month": month_start.isoformat()[:7],
+                "market_avg": market_avg,
+                "procurement_avg": procurement_avg,
+                "market_currency": market_currency,
+                "market_unit": market_unit,
+                "procurement_currency": procurement_currency,
+                "procurement_unit": procurement_unit,
+                "converted_procurement_avg": converted_procurement_price,
+                "converted_currency": market_currency,
+                "converted_unit": market_unit,
+                "unit_conversion_factor": unit_factor,
+                "fx_rate": fx_meta.get("rate") if fx_meta else None,
+                "fx_base": fx_meta.get("base") if fx_meta else None,
+                "fx_quote": fx_meta.get("quote") if fx_meta else None,
+                "fx_as_of": fx_meta.get("as_of") if fx_meta else None,
+                "fx_source": fx_meta.get("source") if fx_meta else None,
+                "fx_note": fx_meta.get("note") if fx_meta else None,
+                "variance_pct": variance_pct,
+                "interpretation": interpretation,
+                "market_records": int(market_month.shape[0]),
+                "procurement_records": int(procurement_month.shape[0]),
+                "comparable": True,
+            }
+        )
+
+    return {
+        "commodity": canonical,
+        "comparisons": comparisons,
+        "notes": "monthly averages",
+        "method": "monthly mean of available daily prices",
+        "months": len(comparisons),
     }
 
 
@@ -716,6 +813,7 @@ TOOL_REGISTRY = {
     "get_price_history": get_price_history,
     "trend_analysis": trend_analysis,
     "compare_procurement_vs_market": compare_procurement_vs_market,
+    "compare_procurement_vs_market_by_month": compare_procurement_vs_market_by_month,
     "variance_over_time": variance_over_time,
     "avg_procurement_cost_this_month": avg_procurement_cost_this_month,
     "cross_commodity_ranking": cross_commodity_ranking,
@@ -831,6 +929,24 @@ def tool_schemas() -> List[Dict[str, Any]]:
                     "properties": {
                         "commodity": {"type": "string"},
                         "date": {"type": "string"},
+                        "force_refresh": {"type": "boolean"},
+                        "fx_rate": {"type": "number"},
+                        "fx_base": {"type": "string"},
+                        "fx_quote": {"type": "string"},
+                    },
+                    "required": ["commodity"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "compare_procurement_vs_market_by_month",
+                "description": "Compare procurement vs market prices by month across all overlapping months (auto FX conversion when needed).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "commodity": {"type": "string"},
                         "force_refresh": {"type": "boolean"},
                         "fx_rate": {"type": "number"},
                         "fx_base": {"type": "string"},
@@ -1172,11 +1288,59 @@ def _convert_price_per_unit(price: float, from_unit: Optional[str], to_unit: Opt
     return None, None
 
 
+def _resolve_fx_for_pair(
+    procurement_currency: Optional[str],
+    market_currency: Optional[str],
+    target_date: date,
+    fx_rate: Optional[float],
+    fx_base: Optional[str],
+    fx_quote: Optional[str],
+    fx_df: pd.DataFrame,
+) -> Tuple[Optional[float], Optional[Dict[str, Any]], Optional[str]]:
+    if not procurement_currency or not market_currency or procurement_currency == market_currency:
+        return None, None, None
+    proc_ccy = procurement_currency.upper()
+    market_ccy = market_currency.upper()
+    if fx_rate is not None:
+        base = (fx_base or proc_ccy).upper()
+        quote = (fx_quote or market_ccy).upper()
+        rate = float(fx_rate)
+        if base == market_ccy and quote == proc_ccy:
+            if rate == 0:
+                return None, None, "invalid fx rate"
+            rate = 1.0 / rate
+            base = proc_ccy
+            quote = market_ccy
+        if base != proc_ccy or quote != market_ccy:
+            return None, None, "fx rate currency mismatch"
+        fx_meta = {
+            "rate": rate,
+            "base": base,
+            "quote": quote,
+            "as_of": target_date.isoformat(),
+            "source": "user",
+            "note": "user provided",
+        }
+        return rate, fx_meta, None
+
+    fx_meta = _get_fx_rate(proc_ccy, market_ccy, target_date, fx_df)
+    if not fx_meta:
+        return None, None, "fx rate required"
+    return float(fx_meta["rate"]), fx_meta, None
+
+
 def _fetch_fx_rate_live(base: str, quote: str, target_date: date) -> Optional[Dict[str, Any]]:
     if not FX_ALLOW_LIVE:
         return None
+    cache_key = (base.upper(), quote.upper(), target_date.isoformat())
+    cached = _FX_LIVE_CACHE.get(cache_key)
+    if cached:
+        return dict(cached)
     if FX_API_PROVIDER == "frankfurter":
-        return _fetch_fx_rate_frankfurter(base, quote, target_date)
+        result = _fetch_fx_rate_frankfurter(base, quote, target_date)
+        if result:
+            _FX_LIVE_CACHE[cache_key] = dict(result)
+        return result
     logger.warning("fx.live.unsupported provider=%s", FX_API_PROVIDER)
     return None
 
