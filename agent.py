@@ -10,7 +10,7 @@ import requests
 import tools
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:1b")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:0.6b")
 OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "3600"))
 
 logger = logging.getLogger("commodity_bot.agent")
@@ -22,6 +22,7 @@ Hard rules:
 3) Ask ONE concise clarifying question only if required parameters are missing (commodity ambiguity, date range, currency/unit).
 4) Every response must include 1-3 suggested follow-up questions aligned to the user's intent.
 5) Use only data returned by tools (which crawl the approved source). If news is unavailable from the source, say so and provide data-only movement insights.
+6) Do not print tool call JSON. Use tool calls only.
 
 Output format:
 When you are done, respond with valid JSON only:
@@ -89,7 +90,7 @@ class Agent:
                     _preview(response.text, 500),
                 )
             response.raise_for_status()
-            logger.debug("ollama_chat.ok status=%s", response.status_code)
+            logger.debug("ollama_chat.ok status=%s json=%s", response.status_code, response.json())
             return response.json()["message"]
         except requests.exceptions.RequestException as exc:
             logger.exception("ollama_chat.error")
@@ -113,6 +114,30 @@ class Agent:
         except json.JSONDecodeError:
             logger.debug("parse_json_response.fallback")
             return content.strip(), fallback_followups[:3]
+
+    def _extract_inline_tool_call(self, content: str):
+        if not content:
+            return None
+        match = re.search(r"\{\s*\"name\"\s*:\s*\"(?P<name>[^\"]+)\".*?\}", content, re.DOTALL)
+        if not match:
+            return None
+        try:
+            payload = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            return None
+        name = payload.get("name")
+        raw_params = payload.get("parameters") or payload.get("arguments") or {}
+        if isinstance(raw_params, list):
+            merged = {}
+            for item in raw_params:
+                if isinstance(item, dict):
+                    merged.update(item)
+            raw_params = merged
+        if not isinstance(raw_params, dict):
+            raw_params = {}
+        if not name:
+            return None
+        return {"name": name, "arguments": raw_params}
 
     def _fallback_followups(self, message: str) -> list:
         logger.debug("fallback_followups.start")
@@ -187,6 +212,48 @@ class Agent:
             return False
         return bool(re.search(r"\\btoday\\b|today's|todays", message.lower()))
 
+    def _is_greeting(self, message: str) -> bool:
+        if not message:
+            return False
+        msg = message.strip().lower()
+        if not msg:
+            return False
+        greeting_patterns = [
+            r"\bhi\b",
+            r"\bhello\b",
+            r"\bhey\b",
+            r"\bhiya\b",
+            r"\byo\b",
+            r"\bsup\b",
+            r"\bhowdy\b",
+            r"\bgreetings\b",
+            r"\bgood morning\b",
+            r"\bgood afternoon\b",
+            r"\bgood evening\b",
+            r"\bmorning\b",
+            r"\bafternoon\b",
+            r"\bevening\b",
+            r"\bhey there\b",
+            r"\bhello there\b",
+            r"\bhi there\b",
+        ]
+        return any(re.search(pattern, msg) for pattern in greeting_patterns)
+
+    def _greeting_response(self, session_id: str):
+        return {
+            "session_id": session_id,
+            "answer_text": (
+                "Hi! I can help with commodity market and procurement pricing from our data. "
+                "Which commodity would you like to analyze?"
+            ),
+            "follow_ups": [
+                "What is the current market price of wheat?",
+                "Compare procurement vs market for sugar.",
+            ],
+            "tool_trace": [],
+            "data_timestamp": tools.get_data_timestamp(),
+        }
+
     def _today_date(self) -> str:
         return datetime.now().date().isoformat()
 
@@ -212,6 +279,9 @@ class Agent:
         today_requested = self._mentions_today(message)
         logger.debug("chat.today_requested session_id=%s today=%s", session_id, today_requested)
         logger.info("chat.allowed_commodities session_id=%s allowed=%s", session_id, allowed)
+        if self._is_greeting(message) and not allowed:
+            logger.info("chat.greeting session_id=%s", session_id)
+            return self._greeting_response(session_id)
 
         if not self._ollama_ping():
             return {
@@ -261,30 +331,48 @@ class Agent:
             if not tool_calls:
                 fallback_followups = self._fallback_followups(message)
                 content = assistant_message.get("content", "")
-                if self._needs_tool(content, tool_trace) and iteration < self.max_iterations - 1:
-                    logger.debug("chat.needs_tool session_id=%s", session_id)
+                inline_tool = self._extract_inline_tool_call(content)
+                if inline_tool:
+                    logger.warning(
+                        "assistant.inline_tool_call session_id=%s tool=%s args=%s",
+                        session_id,
+                        inline_tool["name"],
+                        inline_tool["arguments"],
+                    )
+                    tool_calls = [{"function": {"name": inline_tool["name"], "arguments": inline_tool["arguments"]}}]
                     sessions[session_id].append(
                         {
                             "role": "system",
-                            "content": "Reminder: call tools for numeric facts before responding.",
+                            "content": "Use tool calls instead of printing tool JSON.",
                         }
                     )
-                    continue
-                answer_text, follow_ups = self._parse_json_response(content, fallback_followups)
-                logger.info(
-                    "assistant.final session_id=%s answer_text=%s follow_ups=%s",
-                    session_id,
-                    answer_text,
-                    follow_ups,
-                )
-                logger.info("chat.done session_id=%s tool_calls=%s", session_id, len(tool_trace))
-                return {
-                    "session_id": session_id,
-                    "answer_text": answer_text,
-                    "follow_ups": follow_ups[:3],
-                    "tool_trace": tool_trace,
-                    "data_timestamp": tools.get_data_timestamp(),
-                }
+                    # fall through to tool execution
+                else:
+                    content = assistant_message.get("content", "")
+                    if self._needs_tool(content, tool_trace) and iteration < self.max_iterations - 1:
+                        logger.debug("chat.needs_tool session_id=%s", session_id)
+                        sessions[session_id].append(
+                            {
+                                "role": "system",
+                                "content": "Reminder: call tools for numeric facts before responding.",
+                            }
+                        )
+                        continue
+                    answer_text, follow_ups = self._parse_json_response(content, fallback_followups)
+                    logger.info(
+                        "assistant.final session_id=%s answer_text=%s follow_ups=%s",
+                        session_id,
+                        answer_text,
+                        follow_ups,
+                    )
+                    logger.info("chat.done session_id=%s tool_calls=%s", session_id, len(tool_trace))
+                    return {
+                        "session_id": session_id,
+                        "answer_text": answer_text,
+                        "follow_ups": follow_ups[:3],
+                        "tool_trace": tool_trace,
+                        "data_timestamp": tools.get_data_timestamp(),
+                    }
 
             for call in tool_calls:
                 fn = call.get("function", {})
@@ -328,6 +416,17 @@ class Agent:
             "follow_ups": fallback_followups[:3],
             "tool_trace": tool_trace,
             "data_timestamp": tools.get_data_timestamp(),
+        }
+
+    def chat_stream(self, session_id: str, message: str, sessions: dict):
+        logger.info("chat_stream.start session_id=%s message_len=%s", session_id, len(message))
+        response = self.chat(session_id, message, sessions)
+        yield {
+            "type": "final",
+            "answer_text": response.get("answer_text", ""),
+            "follow_ups": response.get("follow_ups", []),
+            "tool_trace": response.get("tool_trace", []),
+            "data_timestamp": response.get("data_timestamp"),
         }
 
 
