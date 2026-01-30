@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
+import requests
 
 logger = logging.getLogger("commodity_bot.tools")
 
@@ -17,6 +18,12 @@ MARKET_CSV = os.path.join(DATA_DIR, "market_prices.csv")
 PROCUREMENT_CSV = os.path.join(DATA_DIR, "procurement_prices.csv")
 META_JSON = os.path.join(DATA_DIR, "meta.json")
 NEWS_JSON = os.path.join(DATA_DIR, "news.json")
+FX_CSV = os.path.join(DATA_DIR, "fx_rates.csv")
+
+FX_ALLOW_LIVE = os.getenv("FX_ALLOW_LIVE", "1").strip().lower() in {"1", "true", "yes", "y"}
+FX_API_PROVIDER = os.getenv("FX_API_PROVIDER", "frankfurter").strip().lower()
+FX_API_URL = os.getenv("FX_API_URL", "https://api.frankfurter.app").rstrip("/")
+FX_API_TIMEOUT = float(os.getenv("FX_API_TIMEOUT", "10"))
 
 _DATA_CACHE: Dict[str, Any] = {"dataset": None, "ts": 0.0}
 _CACHE_LOCK = threading.Lock()
@@ -172,6 +179,9 @@ def compare_procurement_vs_market(
     commodity: str,
     date: str = "latest",
     force_refresh: bool = False,
+    fx_rate: Optional[float] = None,
+    fx_base: Optional[str] = None,
+    fx_quote: Optional[str] = None,
 ) -> Dict[str, Any]:
     logger.debug(
         "compare_procurement_vs_market commodity=%s date=%s force_refresh=%s",
@@ -244,16 +254,123 @@ def compare_procurement_vs_market(
 
     market_price = float(market_row.iloc[-1]["price"])
     procurement_price = float(procurement_row.iloc[-1]["price"])
-    variance_pct = _pct_change(market_price, procurement_price)
+    market_currency, market_unit = _series_metadata(market_row)
+    procurement_currency, procurement_unit = _series_metadata(procurement_row)
+
+    market_measure = _measure_unit(market_unit)
+    procurement_measure = _measure_unit(procurement_unit)
+    converted_price, unit_factor = _convert_price_per_unit(procurement_price, procurement_measure, market_measure)
+    if converted_price is None:
+        return {
+            "variance_pct": None,
+            "market_price": market_price,
+            "procurement_price": procurement_price,
+            "market_currency": market_currency,
+            "market_unit": market_unit,
+            "procurement_currency": procurement_currency,
+            "procurement_unit": procurement_unit,
+            "interpretation": "unit mismatch",
+            "as_of": target_date.isoformat(),
+            "notes": note,
+            "comparable": False,
+        }
+
+    fx_used = None
+    fx_meta = None
+    if market_currency and procurement_currency and market_currency != procurement_currency:
+        if fx_rate is not None:
+            base = (fx_base or procurement_currency).upper()
+            quote = (fx_quote or market_currency).upper()
+            rate = float(fx_rate)
+            if base == market_currency and quote == procurement_currency:
+                if rate == 0:
+                    return {
+                        "variance_pct": None,
+                        "market_price": market_price,
+                        "procurement_price": procurement_price,
+                        "market_currency": market_currency,
+                        "market_unit": market_unit,
+                        "procurement_currency": procurement_currency,
+                        "procurement_unit": procurement_unit,
+                        "interpretation": "invalid fx rate",
+                        "as_of": target_date.isoformat(),
+                        "notes": note,
+                        "comparable": False,
+                    }
+                rate = 1.0 / rate
+                base = procurement_currency
+                quote = market_currency
+            if base != procurement_currency or quote != market_currency:
+                return {
+                    "variance_pct": None,
+                    "market_price": market_price,
+                    "procurement_price": procurement_price,
+                    "market_currency": market_currency,
+                    "market_unit": market_unit,
+                    "procurement_currency": procurement_currency,
+                    "procurement_unit": procurement_unit,
+                    "interpretation": "fx rate currency mismatch",
+                    "as_of": target_date.isoformat(),
+                    "notes": note,
+                    "comparable": False,
+                }
+            fx_used = rate
+            fx_meta = {
+                "rate": rate,
+                "base": base,
+                "quote": quote,
+                "as_of": target_date.isoformat(),
+                "source": "user",
+                "note": "user provided",
+            }
+        else:
+            fx_meta = _get_fx_rate(procurement_currency, market_currency, target_date, dataset.get("fx_rates"))
+            if not fx_meta:
+                return {
+                    "variance_pct": None,
+                    "market_price": market_price,
+                    "procurement_price": procurement_price,
+                    "market_currency": market_currency,
+                    "market_unit": market_unit,
+                    "procurement_currency": procurement_currency,
+                    "procurement_unit": procurement_unit,
+                    "interpretation": "fx rate required",
+                    "as_of": target_date.isoformat(),
+                    "notes": note,
+                    "comparable": False,
+                    "fx_needed": {"base": procurement_currency, "quote": market_currency},
+                }
+            fx_used = float(fx_meta["rate"])
+
+    converted_procurement_price = converted_price
+    if fx_used is not None:
+        converted_procurement_price = converted_procurement_price * fx_used
+
+    variance_pct = _pct_change(market_price, converted_procurement_price)
     interpretation = "procurement above market" if variance_pct > 0 else "procurement below market"
 
     return {
         "variance_pct": variance_pct,
         "market_price": market_price,
         "procurement_price": procurement_price,
+        "market_currency": market_currency,
+        "market_unit": market_unit,
+        "procurement_currency": procurement_currency,
+        "procurement_unit": procurement_unit,
+        "converted_procurement_price": converted_procurement_price,
+        "converted_currency": market_currency,
+        "converted_unit": market_unit,
+        "unit_conversion_factor": unit_factor,
+        "fx_rate": fx_meta.get("rate") if fx_meta else None,
+        "fx_base": fx_meta.get("base") if fx_meta else None,
+        "fx_quote": fx_meta.get("quote") if fx_meta else None,
+        "fx_as_of": fx_meta.get("as_of") if fx_meta else None,
+        "fx_source": fx_meta.get("source") if fx_meta else None,
+        "fx_note": fx_meta.get("note") if fx_meta else None,
         "interpretation": interpretation,
         "as_of": target_date.isoformat(),
         "notes": note,
+        "comparable": True,
     }
 
 
@@ -501,12 +618,28 @@ def management_summary(commodity: str, force_refresh: bool = False) -> Dict[str,
 
     bullets = []
     if market.get("price") is not None:
+        market_currency = market.get("currency")
+        market_unit = market.get("unit")
+        market_labels = []
+        if market_currency and (not market_unit or market_currency not in str(market_unit)):
+            market_labels.append(market_currency)
+        if market_unit:
+            market_labels.append(market_unit)
+        market_suffix = f" {' '.join(market_labels)}" if market_labels else ""
         bullets.append(
-            f"Market price {market['price']} {market.get('unit') or ''} as of {market.get('as_of')}"
+            f"Market price {market['price']}{market_suffix} as of {market.get('as_of')}"
         )
     if procurement.get("price") is not None:
+        procurement_currency = procurement.get("currency")
+        procurement_unit = procurement.get("unit")
+        procurement_labels = []
+        if procurement_currency and (not procurement_unit or procurement_currency not in str(procurement_unit)):
+            procurement_labels.append(procurement_currency)
+        if procurement_unit:
+            procurement_labels.append(procurement_unit)
+        procurement_suffix = f" {' '.join(procurement_labels)}" if procurement_labels else ""
         bullets.append(
-            f"Procurement price {procurement['price']} {procurement.get('unit') or ''} as of {procurement.get('as_of')}"
+            f"Procurement price {procurement['price']}{procurement_suffix} as of {procurement.get('as_of')}"
         )
     if trend.get("pct_change") is not None:
         bullets.append(
@@ -692,13 +825,16 @@ def tool_schemas() -> List[Dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "compare_procurement_vs_market",
-                "description": "Compare procurement price to market price for a commodity on a date.",
+                "description": "Compare procurement price to market price for a commodity on a date (auto FX conversion when needed).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "commodity": {"type": "string"},
                         "date": {"type": "string"},
                         "force_refresh": {"type": "boolean"},
+                        "fx_rate": {"type": "number"},
+                        "fx_base": {"type": "string"},
+                        "fx_quote": {"type": "string"},
                     },
                     "required": ["commodity"],
                 },
@@ -995,6 +1131,136 @@ def _series_metadata(df: pd.DataFrame) -> Tuple[Optional[str], Optional[str]]:
     return currency, unit
 
 
+def _measure_unit(unit: Optional[str]) -> Optional[str]:
+    if not unit:
+        return None
+    text = str(unit).strip().lower()
+    if "/" in text:
+        text = text.split("/", 1)[1].strip()
+    return text or None
+
+
+def _normalize_measure_unit(unit: Optional[str]) -> Optional[str]:
+    if not unit:
+        return None
+    text = str(unit).strip().lower()
+    mapping = {
+        "kg": "kg",
+        "kgs": "kg",
+        "kilogram": "kg",
+        "kilograms": "kg",
+        "tonne": "tonne",
+        "tonnes": "tonne",
+        "tons": "tonne",
+        "ton": "tonne",
+        "t": "tonne",
+    }
+    return mapping.get(text, text)
+
+
+def _convert_price_per_unit(price: float, from_unit: Optional[str], to_unit: Optional[str]) -> Tuple[Optional[float], Optional[float]]:
+    if from_unit is None or to_unit is None:
+        return None, None
+    from_norm = _normalize_measure_unit(from_unit)
+    to_norm = _normalize_measure_unit(to_unit)
+    if from_norm == to_norm:
+        return float(price), 1.0
+    unit_to_kg = {"kg": 1.0, "tonne": 1000.0}
+    if from_norm in unit_to_kg and to_norm in unit_to_kg:
+        factor = unit_to_kg[to_norm] / unit_to_kg[from_norm]
+        return float(price) * factor, factor
+    return None, None
+
+
+def _fetch_fx_rate_live(base: str, quote: str, target_date: date) -> Optional[Dict[str, Any]]:
+    if not FX_ALLOW_LIVE:
+        return None
+    if FX_API_PROVIDER == "frankfurter":
+        return _fetch_fx_rate_frankfurter(base, quote, target_date)
+    logger.warning("fx.live.unsupported provider=%s", FX_API_PROVIDER)
+    return None
+
+
+def _fetch_fx_rate_frankfurter(base: str, quote: str, target_date: date) -> Optional[Dict[str, Any]]:
+    base_ccy = base.upper()
+    quote_ccy = quote.upper()
+    url = f"{FX_API_URL}/{target_date.isoformat()}"
+    params = {"base": base_ccy, "symbols": quote_ccy}
+    try:
+        response = requests.get(url, params=params, timeout=FX_API_TIMEOUT)
+        response.raise_for_status()
+        payload = response.json()
+    except requests.RequestException:
+        logger.exception("fx.live.error provider=frankfurter base=%s quote=%s", base_ccy, quote_ccy)
+        return None
+    rates = payload.get("rates") or {}
+    if quote_ccy not in rates:
+        logger.warning("fx.live.missing_rate provider=frankfurter base=%s quote=%s", base_ccy, quote_ccy)
+        return None
+    rate = float(rates[quote_ccy])
+    as_of = payload.get("date") or target_date.isoformat()
+    return {
+        "rate": rate,
+        "base": base_ccy,
+        "quote": quote_ccy,
+        "as_of": as_of,
+        "source": "frankfurter",
+        "note": "live api",
+    }
+
+
+def _get_fx_rate(
+    base: str,
+    quote: str,
+    target_date: date,
+    fx_df: pd.DataFrame,
+) -> Optional[Dict[str, Any]]:
+    if not base or not quote:
+        return None
+    base_ccy = base.upper()
+    quote_ccy = quote.upper()
+    if base_ccy == quote_ccy:
+        return {
+            "rate": 1.0,
+            "base": base_ccy,
+            "quote": quote_ccy,
+            "as_of": target_date.isoformat(),
+            "source": "identity",
+            "note": "same currency",
+        }
+    if fx_df is not None and not fx_df.empty:
+        direct = fx_df[(fx_df["base"] == base_ccy) & (fx_df["quote"] == quote_ccy)]
+        inverted = False
+        pool = direct
+        if pool.empty:
+            pool = fx_df[(fx_df["base"] == quote_ccy) & (fx_df["quote"] == base_ccy)]
+            inverted = not pool.empty
+        if not pool.empty:
+            available_dates = sorted(pool["date"].unique())
+            resolved_date, note = _resolve_date(target_date.isoformat(), available_dates)
+            if resolved_date is None:
+                return None
+            row = pool[pool["date"] == resolved_date]
+            if row.empty:
+                return None
+            rate = float(row.iloc[-1]["rate"])
+            source = row.iloc[-1].get("source") if "source" in row.columns else None
+            if inverted:
+                if rate == 0:
+                    return None
+                rate = 1.0 / rate
+            return {
+                "rate": float(rate),
+                "base": base_ccy,
+                "quote": quote_ccy,
+                "as_of": resolved_date.isoformat(),
+                "source": source,
+                "note": "inverse used" if inverted else note,
+            }
+
+    return _fetch_fx_rate_live(base_ccy, quote_ccy, target_date)
+
+
 def _canonicalize_commodity(value: Optional[str]) -> str:
     if not value:
         return ""
@@ -1055,6 +1321,7 @@ def _load_from_csv() -> Dict[str, Any]:
     market_df = _load_csv(MARKET_CSV)
     procurement_df = _load_csv(PROCUREMENT_CSV)
     procurement_df = _apply_procurement_overrides(procurement_df, market_df)
+    fx_df = _load_fx_rates()
     meta = _load_meta()
     news_items = _load_news()
 
@@ -1069,6 +1336,7 @@ def _load_from_csv() -> Dict[str, Any]:
     return {
         "market": market_df,
         "procurement": procurement_df,
+        "fx_rates": fx_df,
         "commodities": commodities,
         "meta": meta,
         "news": news_items,
@@ -1153,6 +1421,27 @@ def _load_news() -> List[Dict[str, Any]]:
         return []
 
 
+def _load_fx_rates() -> pd.DataFrame:
+    if not os.path.exists(FX_CSV):
+        logger.info("load_fx_rates.missing path=%s", FX_CSV)
+        return pd.DataFrame(columns=["base", "quote", "date", "rate", "source"])
+    df = pd.read_csv(FX_CSV)
+    if df.empty:
+        logger.info("load_fx_rates.empty path=%s", FX_CSV)
+        return pd.DataFrame(columns=["base", "quote", "date", "rate", "source"])
+    for col in ("base", "quote", "date", "rate"):
+        if col not in df.columns:
+            df[col] = None
+    if "source" not in df.columns:
+        df["source"] = None
+    df["base"] = df["base"].astype(str).str.upper().str.strip()
+    df["quote"] = df["quote"].astype(str).str.upper().str.strip()
+    df["date"] = pd.to_datetime(df["date"], utc=True, errors="coerce").dt.date
+    df["rate"] = pd.to_numeric(df["rate"], errors="coerce")
+    df = df.dropna(subset=["base", "quote", "date", "rate"])
+    return df[["base", "quote", "date", "rate", "source"]].sort_values(["base", "quote", "date"])
+
+
 def build_source_report(dataset: Dict[str, Any]) -> str:
     meta = dataset.get("meta", {})
     commodities = dataset.get("commodities", [])
@@ -1179,6 +1468,7 @@ def _empty_dataset() -> Dict[str, Any]:
     return {
         "market": pd.DataFrame(columns=["commodity", "date", "price", "currency", "unit"]),
         "procurement": pd.DataFrame(columns=["commodity", "date", "price", "currency", "unit"]),
+        "fx_rates": pd.DataFrame(columns=["base", "quote", "date", "rate", "source"]),
         "commodities": [],
         "meta": {"source": "price-teal-gamma", "captured_at": None, "date_range": {}},
         "news": [],
