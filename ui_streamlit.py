@@ -45,29 +45,31 @@ if user_input:
 
     payload = {"session_id": st.session_state.session_id, "message": user_input}
     logger.info("ui.request.start session_id=%s", st.session_state.session_id)
-    try:
-        response = requests.post(f"{API_URL}/chat", json=payload, timeout=3600)
-        response.raise_for_status()
-        data = response.json()
-        answer = data.get("answer_text", "")
-        follow_ups = data.get("follow_ups", [])
-        st.session_state.data_timestamp = data.get("data_timestamp")
-        logger.info("ui.request.done session_id=%s", st.session_state.session_id)
-    except requests.exceptions.RequestException as exc:
-        logger.exception("ui.request.error session_id=%s", st.session_state.session_id)
-        answer = f"Request failed: {exc}"
-        follow_ups = [
-            "Is the FastAPI server running on port 8000?",
-            "Is Ollama running and the model pulled?",
-        ]
-
-    st.session_state.messages.append(
-        {"role": "assistant", "content": answer, "follow_ups": follow_ups}
-    )
     with st.chat_message("assistant"):
+        with st.spinner("Thinking..."):
+            try:
+                response = requests.post(f"{API_URL}/chat", json=payload, timeout=3600)
+                response.raise_for_status()
+                data = response.json()
+                answer = data.get("answer_text", "")
+                follow_ups = data.get("follow_ups", [])
+                st.session_state.data_timestamp = data.get("data_timestamp")
+                logger.info("ui.request.done session_id=%s", st.session_state.session_id)
+            except requests.exceptions.RequestException as exc:
+                logger.exception("ui.request.error session_id=%s", st.session_state.session_id)
+                answer = f"Request failed: {exc}"
+                follow_ups = [
+                    "Is the FastAPI server running on port 8000?",
+                    "Is Ollama running and the model pulled?",
+                ]
+
         st.markdown(answer)
         if follow_ups:
             st.markdown("**Follow-ups:**")
             for item in follow_ups:
                 st.markdown(f"- {item}")
+
+    st.session_state.messages.append(
+        {"role": "assistant", "content": answer, "follow_ups": follow_ups}
+    )
 
