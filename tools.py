@@ -26,6 +26,10 @@ _SYNONYMS = {
     "soy": "soybeans",
     "maize": "corn",
     "cu": "copper",
+    "aluminium": "aluminum",
+}
+_PROCUREMENT_FIXED_PRICES = {
+    "aluminum": {"price": 2400.0, "currency": "USD", "unit": "USD/tonne"},
 }
 
 
@@ -1050,6 +1054,7 @@ def _load_from_csv() -> Dict[str, Any]:
     logger.info("load_from_csv data_dir=%s", DATA_DIR)
     market_df = _load_csv(MARKET_CSV)
     procurement_df = _load_csv(PROCUREMENT_CSV)
+    procurement_df = _apply_procurement_overrides(procurement_df, market_df)
     meta = _load_meta()
     news_items = _load_news()
 
@@ -1091,6 +1096,35 @@ def _load_csv(path: str) -> pd.DataFrame:
     )
     logger.debug("load_csv.done path=%s rows=%s", path, len(result))
     return result
+
+
+def _apply_procurement_overrides(procurement_df: pd.DataFrame, market_df: pd.DataFrame) -> pd.DataFrame:
+    if not _PROCUREMENT_FIXED_PRICES:
+        return procurement_df
+    result = procurement_df.copy()
+    for commodity, spec in _PROCUREMENT_FIXED_PRICES.items():
+        canonical = _canonicalize_commodity(commodity)
+        market_dates = (
+            market_df[market_df["commodity"] == canonical]["date"].dropna().unique().tolist()
+        )
+        procurement_dates = (
+            result[result["commodity"] == canonical]["date"].dropna().unique().tolist()
+        )
+        dates = market_dates or procurement_dates
+        if not dates:
+            dates = [datetime.utcnow().date()]
+        result = result[result["commodity"] != canonical]
+        override_df = pd.DataFrame(
+            {
+                "commodity": [canonical] * len(dates),
+                "date": dates,
+                "price": [spec["price"]] * len(dates),
+                "currency": [spec.get("currency")] * len(dates),
+                "unit": [spec.get("unit")] * len(dates),
+            }
+        )
+        result = pd.concat([result, override_df], ignore_index=True)
+    return result.sort_values(["commodity", "date"])
 
 
 def _load_meta() -> Dict[str, Any]:
