@@ -9,9 +9,11 @@ import requests
 
 import tools
 
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:0.6b")
+OLLAMA_URL = os.getenv("OLLAMA_URL", "https://ollama.com")
+# OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemini-3-flash-preview:cloud")
 OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "3600"))
+OLLAMA_API_KEY = os.getenv("OLLAMA_API_KEY", "1053ed7152bf4900a41de2c63ee1c9b8.8EMSySgpNtsvHIzxgLAP9dg-")
 
 logger = logging.getLogger("commodity_bot.agent")
 
@@ -105,10 +107,19 @@ class Agent:
         }
         logger.info("agent.init model=%s base_url=%s", self.model, self.base_url)
 
+    def _ollama_headers(self) -> dict:
+        if OLLAMA_API_KEY:
+            return {"Authorization": f"Bearer {OLLAMA_API_KEY}"}
+        return {}
+
     def _ollama_ping(self) -> bool:
         logger.debug("ollama_ping.start")
         try:
-            response = requests.get(f"{self.base_url}/api/tags", timeout=5)
+            response = requests.get(
+                f"{self.base_url}/api/tags",
+                timeout=5,
+                headers=self._ollama_headers(),
+            )
             response.raise_for_status()
             logger.debug("ollama_ping.ok status=%s", response.status_code)
             return True
@@ -129,6 +140,7 @@ class Agent:
                 f"{self.base_url}/api/chat",
                 json=payload,
                 timeout=(5, OLLAMA_TIMEOUT),
+                headers=self._ollama_headers(),
             )
             if response.status_code >= 400:
                 logger.error(

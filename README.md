@@ -6,7 +6,7 @@ Local commodity chatbot that **only** uses data extracted from https://price-tea
 - Windows PowerShell
 - Python 3.11+
 - Ollama running locally at http://localhost:11434
-- A tool-calling capable model available (default: `qwen3:0.6b`, override with `OLLAMA_MODEL`)
+- A tool-calling capable model available (default: `gemini-3-flash-preview:cloud`, override with `OLLAMA_MODEL`)
 
 ## Setup (PowerShell)
 ```powershell
@@ -28,9 +28,10 @@ streamlit run ui_streamlit.py
 ```
 
 ## Environment Variables
-- `OLLAMA_MODEL` (default: qwen3:0.6b)
+- `OLLAMA_MODEL` (default: gemini-3-flash-preview:cloud)
 - `OLLAMA_URL` (default: http://localhost:11434)
 - `OLLAMA_TIMEOUT` (seconds, default: 60)
+- `OLLAMA_API_KEY` (optional; sent as Bearer token if your Ollama endpoint requires auth)
 - `API_URL` (Streamlit -> FastAPI, default: http://localhost:8000)
 - `DATA_CACHE_TTL_SECONDS` (default: 300)
 - `DATA_DIR` (default: ./data)
