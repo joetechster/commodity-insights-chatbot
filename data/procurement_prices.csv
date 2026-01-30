@@ -70,52 +70,6 @@ palm oil,2025-10-01,1.33,USD,USD/tonne
 palm oil,2025-10-13,1.22,USD,USD/tons
 palm oil,2025-11-01,1.31,USD,USD/tonne
 palm oil,2025-12-01,1.27,USD,USD/tonne
-wheat,2025-01-04,7.12,GHS,GHS/bushel
-wheat,2025-02-06,7.36,GHS,GHS/bushel
-wheat,2025-02-18,7.23,GHS,GHS/bushel
-wheat,2025-03-05,7.28,GHS,GHS/bushel
-wheat,2025-04-04,7.28,GHS,GHS/bushel
-wheat,2025-05-05,5.48,GHS,GHS/bushel
-wheat,2025-05-27,9.43,GHS,GHS/bushel
-wheat,2025-05-31,0.4,USD,USD/bushel
-wheat,2025-05-31,0.54,USD,USD/bushel
-wheat,2025-06-02,0.54,USD,USD/bushel
-wheat,2025-06-04,9.43,GHS,GHS/bushel
-wheat,2025-06-06,9.43,GHS,GHS/bushel
-wheat,2025-06-09,9.43,GHS,GHS/bushel
-wheat,2025-06-13,9.63,GHS,GHS/bushel
-wheat,2025-06-17,0.384,USD,USD/bushel
-wheat,2025-06-17,0.404,USD,USD/bushel
-wheat,2025-06-17,0.42,USD,USD/bushel
-wheat,2025-06-17,0.65,USD,USD/bushel
-wheat,2025-06-18,0.41,USD,USD/bushel
-wheat,2025-06-18,0.577,USD,USD/bushel
-wheat,2025-06-19,0.41,USD,USD/bushel
-wheat,2025-06-19,0.42,USD,USD/bushel
-wheat,2025-06-19,9.43,GHS,GHS/bushel
-wheat,2025-06-20,0.54,USD,USD/bushel
-wheat,2025-06-21,0.395,USD,USD/bushel
-wheat,2025-06-21,0.426,USD,USD/bushel
-wheat,2025-06-21,0.54,USD,USD/bushel
-wheat,2025-06-23,0.42,USD,USD/bushel
-wheat,2025-06-23,0.62,USD,USD/bushel
-wheat,2025-07-01,9.43,GHS,GHS/bushel
-wheat,2025-07-02,0.54,USD,USD/bushel
-wheat,2025-07-21,0.54,USD,USD/bushel
-wheat,2025-07-22,0.54,USD,USD/bushel
-wheat,2025-07-29,0.4,USD,USD/bushel
-wheat,2025-07-31,0.62,USD,USD/bushel
-wheat,2025-07-31,9.23,GHS,GHS/bushel
-wheat,2025-08-08,9.19,GHS,GHS/bushel
-wheat,2025-08-14,0.418,USD,USD/bushel
-wheat,2025-09-11,0.396,USD,USD/bushel
-wheat,2025-09-11,0.418,USD,USD/bushel
-wheat,2025-10-09,0.42,USD,USD/bushel
-wheat,2025-11-06,0.41,USD,USD/bushel
-wheat,2025-11-13,0.396,USD,USD/bushel
-wheat,2025-11-18,0.405,USD,USD/bushel
-wheat,2025-11-18,0.41,USD,USD/bushel
-wheat,2025-11-20,0.405,USD,USD/bushel
 brent crude oil,2025-12-01,1.27,USD,USD/kg
 brent crude oil,2025-11-11,1.31,USD,USD/kg
 brent crude oil,2025-10-10,1.33,USD,USD/kg
@@ -175,3 +129,19 @@ sugar,2025-01-01,1441.86,NGN,NGN/kg
 sugar,2024-12-01,1460.46,NGN,NGN/kg
 sugar,2024-11-01,1460.46,NGN,NGN/kg
 sugar,2024-10-01,1460.46,NGN,NGN/kg
+wheat,2025-01-01,261.4,USD,USD/kg
+wheat,2025-02-01,282.97,USD,USD/kg
+wheat,2025-02-01,273.69,USD,USD/kg
+wheat,2025-04-01,279.39,USD,USD/kg
+wheat,2025-04-01,276.5,USD,USD/kg
+wheat,2025-05-01,237,USD,USD/kg
+wheat,2025-05-01,652.06,USD,USD/kg
+wheat,2025-06-01,281.4,USD,USD/kg
+wheat,2025-07-01,274.92,USD,USD/kg
+wheat,2025-07-01,306,USD,USD/kg
+wheat,2025-08-01,274.8,USD,USD/kg
+wheat,2025-08-01,278.12,USD,USD/kg
+wheat,2025-10-01,269,USD,USD/kg
+wheat,2025-10-01,276.17,USD,USD/kg
+wheat,2025-10-01,276.17,USD,USD/kg
+wheat,2025-12-01,272,USD,USD/kg
