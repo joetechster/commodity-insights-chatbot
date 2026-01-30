@@ -94,7 +94,7 @@ class Agent:
         self.model = OLLAMA_MODEL
         self.base_url = OLLAMA_URL.rstrip("/")
         self.tools = tools.tool_schemas()
-        self.max_iterations = 6
+        self.max_iterations = 20
         self.tool_exemptions = {
             "list_commodities",
             "resolve_commodity",
