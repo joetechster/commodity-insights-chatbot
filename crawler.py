@@ -12,6 +12,10 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 from bs4 import BeautifulSoup
 
+from env import load_env
+
+load_env()
+
 SOURCE_URL = "https://price-teal-gamma.vercel.app/"
 MAX_JSON_BYTES = int(os.getenv("CRAWLER_MAX_JSON_BYTES", "1048576"))
 DEFAULT_TIMEOUT_MS = int(os.getenv("CRAWLER_TIMEOUT_MS", "20000"))

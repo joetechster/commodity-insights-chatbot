@@ -5,11 +5,15 @@ import uuid
 import requests
 import streamlit as st
 
+from env import load_env
+
 logging.basicConfig(
     level=logging.DEBUG,
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
 )
 logger = logging.getLogger("commodity_bot.ui")
+
+load_env()
 
 API_URL = os.getenv("API_URL", "http://localhost:8000")
 

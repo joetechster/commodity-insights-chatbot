@@ -10,7 +10,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 import requests
 
+from env import load_env
+
 logger = logging.getLogger("commodity_bot.tools")
+
+load_env()
 
 CACHE_TTL_SECONDS = int(os.getenv("DATA_CACHE_TTL_SECONDS", "300"))
 DATA_DIR = os.getenv("DATA_DIR", os.path.join(os.path.dirname(__file__), "data"))

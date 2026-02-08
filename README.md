@@ -5,7 +5,7 @@ Local commodity chatbot that **only** uses data extracted from https://price-tea
 ## Prerequisites
 - Windows PowerShell
 - Python 3.11+
-- Ollama running locally at http://localhost:11434
+- An Ollama-compatible endpoint reachable at `OLLAMA_URL`
 - A tool-calling capable model available (default: `gemini-3-flash-preview:cloud`, override with `OLLAMA_MODEL`)
 
 ## Setup (PowerShell)
@@ -16,6 +16,8 @@ pip install -r requirements.txt
 python -m playwright install
 python crawler.py --output-dir data
 ```
+
+Configuration is read from `.env` in the project root and auto-loaded by the app modules.
 
 ## Run
 ```powershell
@@ -29,8 +31,8 @@ streamlit run ui_streamlit.py
 
 ## Environment Variables
 - `OLLAMA_MODEL` (default: gemini-3-flash-preview:cloud)
-- `OLLAMA_URL` (default: http://localhost:11434)
-- `OLLAMA_TIMEOUT` (seconds, default: 60)
+- `OLLAMA_URL` (default: https://ollama.com)
+- `OLLAMA_TIMEOUT` (seconds, default: 3600)
 - `OLLAMA_API_KEY` (optional; sent as Bearer token if your Ollama endpoint requires auth)
 - `API_URL` (Streamlit -> FastAPI, default: http://localhost:8000)
 - `DATA_CACHE_TTL_SECONDS` (default: 300)
@@ -39,6 +41,12 @@ streamlit run ui_streamlit.py
 - `CRAWLER_ALLOW_LIVE` (set to 0 to disable live crawling)
 - `CRAWLER_TIMEOUT_MS` (default: 20000)
 - `CRAWLER_MAX_JSON_BYTES` (default: 1048576)
+- `FX_ALLOW_LIVE` (default: 1)
+- `FX_API_PROVIDER` (default: frankfurter)
+- `FX_API_URL` (default: https://api.frankfurter.app)
+- `FX_API_TIMEOUT` (seconds, default: 10)
+- `FX_FALLBACK_PROVIDER` (default: fxratesapi)
+- `FX_FALLBACK_URL` (default: https://api.fxratesapi.com)
 
 ## Demo Queries (UI)
 1) "What is the current price of wheat?"

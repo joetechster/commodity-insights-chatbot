@@ -7,7 +7,10 @@ from datetime import datetime
 
 import requests
 
+from env import load_env
 import tools
+
+load_env()
 
 OLLAMA_URL = os.getenv("OLLAMA_URL", "https://ollama.com")
 # OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
