@@ -5,8 +5,8 @@ Local commodity chatbot that **only** uses data extracted from https://price-tea
 ## Prerequisites
 - Windows PowerShell
 - Python 3.11+
-- An Ollama-compatible endpoint reachable at `OLLAMA_URL`
-- A tool-calling capable model available (default: `gemini-3-flash-preview:cloud`, override with `OLLAMA_MODEL`)
+- An Azure OpenAI resource with a tool-calling capable deployment (default deployment: `gpt-4.1`)
+- `AZURE_KEY` and `AZURE_ENDPOINT` configured in `.env`
 
 ## Setup (PowerShell)
 ```powershell
@@ -30,10 +30,9 @@ streamlit run ui_streamlit.py
 ```
 
 ## Environment Variables
-- `OLLAMA_MODEL` (default: gemini-3-flash-preview:cloud)
-- `OLLAMA_URL` (default: https://ollama.com)
-- `OLLAMA_TIMEOUT` (seconds, default: 3600)
-- `OLLAMA_API_KEY` (optional; sent as Bearer token if your Ollama endpoint requires auth)
+- `AZURE_KEY` (Azure OpenAI API key)
+- `AZURE_ENDPOINT` (e.g. https://tgsccbopenai.openai.azure.com/)
+- Deployment `gpt-4.1` and API version `2025-01-01-preview` are set in `agent.py`
 - `API_URL` (Streamlit -> FastAPI, default: http://localhost:8000)
 - `DATA_CACHE_TTL_SECONDS` (default: 300)
 - `DATA_DIR` (default: ./data)
@@ -80,4 +79,4 @@ curl -X POST http://localhost:8000/chat `
 - Data is crawled **offline** into CSV files and cached for 5 minutes by default.
 - Refresh data manually anytime: `python crawler.py --output-dir data`
 - If no news feed is present on the source site, the bot will state that explicitly and provide data-only movement insights.
-- If you see timeouts, ensure Playwright and Ollama are installed and running.
+- If you see timeouts, ensure Playwright is installed and the Azure OpenAI endpoint/key are reachable.

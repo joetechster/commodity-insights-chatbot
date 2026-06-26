@@ -1,24 +1,23 @@
 ﻿import json
-import logging
-import os
 import re
 import uuid
 from datetime import datetime
 
-import requests
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
+from langchain_openai import AzureChatOpenAI
 
-from env import load_env
 import tools
+from config import AZURE_ENDPOINT, AZURE_KEY, get_logger
 
-load_env()
+AZURE_DEPLOYMENT = "gpt-4.1"
+AZURE_API_VERSION = "2025-01-01-preview"
 
-OLLAMA_URL = os.getenv("OLLAMA_URL", "https://ollama.com")
-# OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "gemini-3-flash-preview:cloud")
-OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "3600"))
-OLLAMA_API_KEY = os.getenv("OLLAMA_API_KEY", "1053ed7152bf4900a41de2c63ee1c9b8.8EMSySgpNtsvHIzxgLAP9dg-")
-
-logger = logging.getLogger("commodity_bot.agent")
+logger = get_logger("commodity_bot.agent")
 
 SYSTEM_PROMPT = """You are the Tolaram Commodity Intelligence Chatbot.
 
@@ -105,11 +104,37 @@ def _preview(text: str, limit: int = 200) -> str:
     return sanitized
 
 
+def _stringify_message_content(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        text_parts = []
+        for part in content:
+            if isinstance(part, str):
+                text_parts.append(part)
+            elif isinstance(part, dict) and part.get("type") == "text":
+                text_parts.append(part.get("text", ""))
+        return "".join(text_parts).strip()
+    return str(content or "")
+
+
+def create_chat_llm():
+    logger.info("Initializing AzureChatOpenAI (%s)...", AZURE_DEPLOYMENT)
+    return AzureChatOpenAI(
+        azure_endpoint=AZURE_ENDPOINT,
+        azure_deployment=AZURE_DEPLOYMENT,
+        api_version=AZURE_API_VERSION,
+        api_key=AZURE_KEY,
+        temperature=0,
+    )
+
+
 class Agent:
     def __init__(self):
-        self.model = OLLAMA_MODEL
-        self.base_url = OLLAMA_URL.rstrip("/")
+        self.model = AZURE_DEPLOYMENT
+        self.llm = create_chat_llm()
         self.tools = tools.tool_schemas()
+        self.llm_with_tools = self.llm.bind_tools(self.tools)
         self.max_iterations = 20
         self.tool_exemptions = {
             "list_commodities",
@@ -121,57 +146,7 @@ class Agent:
             "get_procurement_price",
             "compare_procurement_vs_market",
         }
-        logger.info("agent.init model=%s base_url=%s", self.model, self.base_url)
-
-    def _ollama_headers(self) -> dict:
-        if OLLAMA_API_KEY:
-            return {"Authorization": f"Bearer {OLLAMA_API_KEY}"}
-        return {}
-
-    def _ollama_ping(self) -> bool:
-        logger.debug("ollama_ping.start")
-        try:
-            response = requests.get(
-                f"{self.base_url}/api/tags",
-                timeout=5,
-                headers=self._ollama_headers(),
-            )
-            response.raise_for_status()
-            logger.debug("ollama_ping.ok status=%s", response.status_code)
-            return True
-        except requests.exceptions.RequestException:
-            logger.exception("ollama_ping.error")
-            return False
-
-    def _ollama_chat(self, messages):
-        logger.debug("ollama_chat.start messages=%s", len(messages))
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "tools": self.tools,
-            "stream": False,
-        }
-        try:
-            response = requests.post(
-                f"{self.base_url}/api/chat",
-                json=payload,
-                timeout=(5, OLLAMA_TIMEOUT),
-                headers=self._ollama_headers(),
-            )
-            if response.status_code >= 400:
-                logger.error(
-                    "ollama_chat.http_error status=%s body=%s",
-                    response.status_code,
-                    _preview(response.text, 500),
-                )
-            response.raise_for_status()
-            logger.debug("ollama_chat.ok status=%s json=%s", response.status_code, response.json())
-            return response.json()["message"]
-        except requests.exceptions.RequestException as exc:
-            logger.exception("ollama_chat.error")
-            raise RuntimeError(
-                "Ollama request failed. Ensure Ollama is running and the model is available."
-            ) from exc
+        logger.info("agent.init model=%s endpoint=%s", self.model, AZURE_ENDPOINT)
 
     def _parse_json_response(self, content: str, fallback_followups):
         logger.debug("parse_json_response.start")
@@ -346,9 +321,9 @@ class Agent:
         if not session_id:
             session_id = str(uuid.uuid4())
         if session_id not in sessions:
-            sessions[session_id] = [{"role": "system", "content": SYSTEM_PROMPT}]
+            sessions[session_id] = [SystemMessage(content=SYSTEM_PROMPT)]
 
-        sessions[session_id].append({"role": "user", "content": message})
+        sessions[session_id].append(HumanMessage(content=message))
         tool_trace = []
         allowed = self._extract_allowed_commodities(message)
         today_requested = self._mentions_today(message)
@@ -358,54 +333,36 @@ class Agent:
             logger.info("chat.greeting session_id=%s", session_id)
             return self._greeting_response(session_id)
 
-        if not self._ollama_ping():
-            return {
-                "session_id": session_id,
-                "answer_text": "Ollama is unreachable at http://localhost:11434.",
-                "follow_ups": [
-                    "Is Ollama running and the model pulled?",
-                    "Want to retry after starting Ollama?",
-                ],
-                "tool_trace": tool_trace,
-                "data_timestamp": tools.get_data_timestamp(),
-            }
-
         for iteration in range(self.max_iterations):
             logger.debug("chat.iteration session_id=%s iteration=%s", session_id, iteration + 1)
             try:
-                assistant_message = self._ollama_chat(sessions[session_id])
-            except RuntimeError as exc:
-                logger.error("chat.ollama_error session_id=%s error=%s", session_id, exc)
+                assistant_message = self.llm_with_tools.invoke(sessions[session_id])
+            except Exception as exc:
+                logger.exception("chat.azure_error session_id=%s error=%s", session_id, exc)
                 return {
                     "session_id": session_id,
                     "answer_text": (
-                        "Ollama returned an error while processing the request. "
-                        "Check the model name and that it supports tool calling."
+                        "Azure OpenAI returned an error while processing the request. "
+                        "Check the deployment name, endpoint, and API key configuration."
                     ),
                     "follow_ups": [
-                        "Should I switch back to a tool-calling model?",
-                        "Do you want to keep this model and disable tools?",
+                        "Is the Azure OpenAI key/endpoint configured?",
+                        "Want to retry the request?",
                     ],
                     "tool_trace": tool_trace,
                     "data_timestamp": tools.get_data_timestamp(),
                 }
-            tool_calls = assistant_message.get("tool_calls") or []
+            tool_calls = getattr(assistant_message, "tool_calls", None) or []
+            content = _stringify_message_content(getattr(assistant_message, "content", ""))
             logger.debug(
                 "assistant.raw session_id=%s content=%s tool_calls=%s",
                 session_id,
-                assistant_message.get("content", ""),
+                content,
                 len(tool_calls),
             )
-            sessions[session_id].append(
-                {
-                    "role": "assistant",
-                    "content": assistant_message.get("content", ""),
-                    "tool_calls": tool_calls,
-                }
-            )
+            sessions[session_id].append(assistant_message)
             if not tool_calls:
                 fallback_followups = self._fallback_followups(message)
-                content = assistant_message.get("content", "")
                 inline_tool = self._extract_inline_tool_call(content)
                 if inline_tool:
                     logger.warning(
@@ -414,23 +371,25 @@ class Agent:
                         inline_tool["name"],
                         inline_tool["arguments"],
                     )
-                    tool_calls = [{"function": {"name": inline_tool["name"], "arguments": inline_tool["arguments"]}}]
-                    sessions[session_id].append(
+                    inline_id = f"call_{uuid.uuid4().hex[:8]}"
+                    tool_calls = [
                         {
-                            "role": "system",
-                            "content": "Use tool calls instead of printing tool JSON.",
+                            "name": inline_tool["name"],
+                            "args": inline_tool["arguments"],
+                            "id": inline_id,
                         }
-                    )
+                    ]
+                    # Replace the plain assistant turn with one that carries the
+                    # synthesized tool call so the ToolMessage below pairs up.
+                    sessions[session_id][-1] = AIMessage(content="", tool_calls=tool_calls)
                     # fall through to tool execution
                 else:
-                    content = assistant_message.get("content", "")
                     if self._needs_tool(content, tool_trace) and iteration < self.max_iterations - 1:
                         logger.debug("chat.needs_tool session_id=%s", session_id)
                         sessions[session_id].append(
-                            {
-                                "role": "system",
-                                "content": "Reminder: call tools for numeric facts before responding.",
-                            }
+                            SystemMessage(
+                                content="Reminder: call tools for numeric facts before responding."
+                            )
                         )
                         continue
                     answer_text, follow_ups = self._parse_json_response(content, fallback_followups)
@@ -450,9 +409,8 @@ class Agent:
                     }
 
             for call in tool_calls:
-                fn = call.get("function", {})
-                name = fn.get("name")
-                arguments_raw = fn.get("arguments") or {}
+                name = call.get("name")
+                arguments_raw = call.get("args") or {}
                 if isinstance(arguments_raw, dict):
                     arguments = arguments_raw
                 else:
@@ -475,11 +433,11 @@ class Agent:
                 logger.debug("tool.result session_id=%s tool=%s result=%s", session_id, name, result)
                 tool_trace.append({"tool": name, "arguments": arguments, "result": result})
                 sessions[session_id].append(
-                    {
-                        "role": "tool",
-                        "tool_name": name,
-                        "content": tools.stringify_tool_result(result),
-                    }
+                    ToolMessage(
+                        content=tools.stringify_tool_result(result),
+                        tool_call_id=call.get("id"),
+                        name=name,
+                    )
                 )
                 logger.info("tool.done session_id=%s tool=%s", session_id, name)
 

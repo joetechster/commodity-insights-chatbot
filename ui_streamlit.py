@@ -64,7 +64,7 @@ if user_input:
                 answer = f"Request failed: {exc}"
                 follow_ups = [
                     "Is the FastAPI server running on port 8000?",
-                    "Is Ollama running and the model pulled?",
+                    "Is the Azure OpenAI key/endpoint configured?",
                 ]
 
         st.markdown(answer)
